@@ -1,0 +1,465 @@
+import { AddRoomMediaBottomSheet } from "@/components/room/AddRoomMediaBottomSheet";
+import { RoomChatSection } from "@/components/room/RoomChatSection";
+import { RoomHeader, type RoomSection } from "@/components/room/RoomHeader";
+import { RoomMediaSection } from "@/components/room/RoomMediaSection";
+import { RoomMembersSection } from "@/components/room/RoomMembersSection";
+import {
+  RoomVideoPlayer,
+  type RoomVideoPlayerHandle,
+} from "@/components/room/RoomVideoPlayer";
+import { queryKeys } from "@/hooks/queryKeys";
+import { useDownloads } from "@/hooks/useDownloads";
+import { useRoom } from "@/hooks/useRoom";
+import { THEME } from "@/lib/theme";
+import {
+  addRoomMedia,
+  endRoom,
+  leaveRoom,
+  removeRoomMedia,
+  transferRoomHost,
+  updateRoomState,
+} from "@/services/roomService";
+import type { LibraryItem } from "@/types/library";
+import type {
+  PlaybackCommandPayload,
+  PlaybackStatus,
+  RoomMediaItem,
+  RoomParticipant,
+} from "@/types/room";
+import { useQueryClient } from "@tanstack/react-query";
+import { router, useLocalSearchParams } from "expo-router";
+import { useCallback, useMemo, useRef, useState } from "react";
+import {
+  ActivityIndicator,
+  Alert,
+  KeyboardAvoidingView,
+  Platform,
+  Pressable,
+  Text,
+} from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
+
+export default function RoomScreen() {
+  const { id } = useLocalSearchParams<{ id: string }>();
+  const queryClient = useQueryClient();
+  const playerHandleRef = useRef<RoomVideoPlayerHandle>(null);
+  const hasHandledEndRef = useRef(false);
+
+  const { downloads, startDownload, pauseDownload, resumeDownload } =
+    useDownloads();
+  const [activeSection, setActiveSection] = useState<RoomSection>("chat");
+  const [isAddMediaOpen, setIsAddMediaOpen] = useState(false);
+  const [isLeaving, setIsLeaving] = useState(false);
+  const [readChatCount, setReadChatCount] = useState(0);
+
+  const handleRoomEnded = useCallback(() => {
+    if (hasHandledEndRef.current) return;
+    hasHandledEndRef.current = true;
+    void queryClient.invalidateQueries({ queryKey: queryKeys.publicRooms });
+    Alert.alert("Room Ended", "The host has closed this room.", [
+      { text: "OK", onPress: () => router.replace("/(tabs)") },
+    ]);
+    router.replace("/(tabs)");
+  }, [queryClient]);
+
+  const handleBecameHost = useCallback(() => {
+    Alert.alert(
+      "You are now the host",
+      "You can manage room media or end the room."
+    );
+  }, []);
+
+  const handleIncomingCommand = useCallback(
+    (payload: PlaybackCommandPayload) => {
+      playerHandleRef.current?.applyRemoteCommand(payload);
+    },
+    []
+  );
+
+  const {
+    room,
+    participants,
+    roomMedia,
+    isHost,
+    identity,
+    onlineGuestIds,
+    chatMessages,
+    isLoading,
+    error,
+    refetch,
+    sendPlaybackCommand,
+    sendChatMessage,
+    sendRoomUpdated,
+  } = useRoom(id, handleIncomingCommand, handleRoomEnded, handleBecameHost);
+
+  const activeMedia = useMemo(() => {
+    if (!room) return null;
+    if (room.selected_media_id) {
+      const byId = roomMedia.find((m) => m.id === room.selected_media_id);
+      if (byId) return byId;
+    }
+    if (room.selected_media_title) {
+      return (
+        roomMedia.find((m) => m.title === room.selected_media_title) ?? null
+      );
+    }
+    return null;
+  }, [room, roomMedia]);
+
+  const activeDownload = useMemo(() => {
+    if (!activeMedia) return undefined;
+    return downloads.find(
+      (d) =>
+        d.sourceUrl === activeMedia.drive_url ||
+        d.title.toLowerCase() === activeMedia.title.toLowerCase()
+    );
+  }, [activeMedia, downloads]);
+
+  const unreadChatCount =
+    activeSection === "chat"
+      ? 0
+      : Math.max(0, chatMessages.length - readChatCount);
+
+  const handleSelectSection = (section: RoomSection) => {
+    setActiveSection(section);
+    if (section === "chat") {
+      setReadChatCount(chatMessages.length);
+    }
+  };
+
+  const handleDispatchCommand = useCallback(
+    async (
+      type: PlaybackCommandPayload["type"],
+      nextStatus: PlaybackStatus,
+      nextPosition: number
+    ) => {
+      if (!room) return;
+      if (identity) {
+        await sendPlaybackCommand({
+          type,
+          playbackStatus: nextStatus,
+          position: nextPosition,
+          sentAt: new Date().toISOString(),
+          senderGuestId: identity.guestId,
+          senderName: identity.displayName,
+        }).catch(() => {});
+      }
+      await updateRoomState(room.id, {
+        playbackStatus: nextStatus,
+        playbackPosition: nextPosition,
+      }).catch(() => {});
+      await sendRoomUpdated("status").catch(() => {});
+    },
+    [identity, room, sendPlaybackCommand, sendRoomUpdated]
+  );
+
+  const handleDownloadMedia = useCallback(
+    async (item: RoomMediaItem) => {
+      await startDownload({ title: item.title, driveUrl: item.drive_url });
+    },
+    [startDownload]
+  );
+
+  const handlePlayMedia = async (item: RoomMediaItem) => {
+    if (!room || !isHost) return;
+    try {
+      playerHandleRef.current?.resetForNewMedia();
+      if (identity) {
+        await sendPlaybackCommand({
+          type: "play",
+          playbackStatus: "playing",
+          position: 0,
+          mediaTitle: item.title,
+          sentAt: new Date().toISOString(),
+          senderGuestId: identity.guestId,
+          senderName: identity.displayName,
+        }).catch(() => {});
+      }
+      await updateRoomState(room.id, {
+        status: "playing",
+        selectedMediaId: item.id,
+        selectedMediaTitle: item.title,
+        playbackStatus: "playing",
+        playbackPosition: 0,
+      });
+      await refetch();
+      await sendRoomUpdated("media", {
+        mediaTitle: item.title,
+        mediaAction: "selected",
+      });
+    } catch (err) {
+      Alert.alert(
+        "Error",
+        err instanceof Error ? err.message : "Could not play media"
+      );
+    }
+  };
+
+  const handleRemoveMedia = (item: RoomMediaItem) => {
+    if (!room) return;
+    Alert.alert("Remove Media", `Remove "${item.title}" from this room?`, [
+      { text: "Cancel", style: "cancel" },
+      {
+        text: "Remove",
+        style: "destructive",
+        onPress: () => {
+          void (async () => {
+            try {
+              await removeRoomMedia(room.id, item.id);
+              await refetch();
+              await sendRoomUpdated("media", {
+                mediaTitle: item.title,
+                mediaAction: "removed",
+              });
+            } catch (err) {
+              Alert.alert(
+                "Error",
+                err instanceof Error ? err.message : "Could not remove media"
+              );
+            }
+          })();
+        },
+      },
+    ]);
+  };
+
+  const handleAddFromLibrary = async (item: LibraryItem) => {
+    if (!room) return;
+    await addRoomMedia(room.id, item.title, item.driveUrl);
+    await refetch();
+    await sendRoomUpdated("media", {
+      mediaTitle: item.title,
+      mediaAction: "added",
+    });
+  };
+
+  const handleTransferHost = (member: RoomParticipant) => {
+    if (!room || !isHost || member.guest_id === identity?.guestId) return;
+    Alert.alert(
+      "Make Host",
+      `Transfer host controls to ${member.display_name}?`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Transfer",
+          onPress: () => {
+            void (async () => {
+              try {
+                const newHostName = await transferRoomHost(
+                  room.id,
+                  member.guest_id
+                );
+                await refetch();
+                await sendRoomUpdated("host_changed", {
+                  newHostGuestId: member.guest_id,
+                  newHostName,
+                });
+              } catch (err) {
+                Alert.alert(
+                  "Error",
+                  err instanceof Error
+                    ? err.message
+                    : "Could not transfer host"
+                );
+              }
+            })();
+          },
+        },
+      ]
+    );
+  };
+
+  const handleLeave = async () => {
+    if (isLeaving) return;
+    setIsLeaving(true);
+    try {
+      if (room) {
+        await queryClient.cancelQueries({
+          queryKey: queryKeys.roomDetails(room.id),
+        });
+        try {
+          const result = await leaveRoom(room.id);
+          if (result.host_migrated) {
+            await sendRoomUpdated("host_changed", {
+              newHostGuestId: result.new_host_guest_id,
+              newHostName: result.new_host_username,
+            }).catch(() => {});
+          } else {
+            await sendRoomUpdated("left").catch(() => {});
+          }
+        } catch {
+          // Best-effort leave if offline
+        }
+        queryClient.removeQueries({ queryKey: queryKeys.roomDetails(room.id) });
+        await queryClient.invalidateQueries({ queryKey: queryKeys.publicRooms });
+      }
+      if (router.canGoBack()) {
+        router.back();
+      } else {
+        router.replace("/(tabs)");
+      }
+    } finally {
+      setIsLeaving(false);
+    }
+  };
+
+  const handleEndRoom = () => {
+    if (!room || !isHost) return;
+    Alert.alert(
+      "End Room",
+      "This will immediately close the room for all participants.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "End Room",
+          style: "destructive",
+          onPress: () => {
+            void (async () => {
+              try {
+                hasHandledEndRef.current = true;
+                await queryClient.cancelQueries({
+                  queryKey: queryKeys.roomDetails(room.id),
+                });
+                await endRoom(room.id);
+                await sendRoomUpdated("room_ended").catch(() => {});
+                queryClient.removeQueries({
+                  queryKey: queryKeys.roomDetails(room.id),
+                });
+                await queryClient.invalidateQueries({
+                  queryKey: queryKeys.publicRooms,
+                });
+                if (router.canGoBack()) {
+                  router.back();
+                } else {
+                  router.replace("/(tabs)");
+                }
+              } catch (err) {
+                hasHandledEndRef.current = false;
+                Alert.alert(
+                  "Could not end room",
+                  err instanceof Error ? err.message : "Unknown error"
+                );
+              }
+            })();
+          },
+        },
+      ]
+    );
+  };
+
+  const handleSendChat = async (text: string) => {
+    await sendChatMessage(text);
+    setReadChatCount((c) => c + 1);
+  };
+
+  if (isLoading && !room) {
+    return (
+      <SafeAreaView className="flex-1 items-center justify-center bg-bg">
+        <ActivityIndicator color={THEME.accent} />
+        <Text className="mt-3 text-sm text-secondary">Loading room...</Text>
+      </SafeAreaView>
+    );
+  }
+
+  if (error || !room) {
+    return (
+      <SafeAreaView className="flex-1 items-center justify-center gap-4 bg-bg px-6">
+        <Text className="text-lg font-semibold text-primary">
+          Room unavailable
+        </Text>
+        <Text className="text-center text-sm text-secondary">
+          {error instanceof Error
+            ? error.message
+            : "This room may have ended or expired."}
+        </Text>
+        <Pressable
+          onPress={() => router.replace("/(tabs)")}
+          className="flex-row items-center justify-center rounded-xl bg-accent px-5 py-3.5 active:opacity-80"
+        >
+          <Text className="text-[15px] font-semibold tracking-tight text-[#090909]">
+            Back to Rooms
+          </Text>
+        </Pressable>
+      </SafeAreaView>
+    );
+  }
+
+  return (
+    <SafeAreaView edges={["top"]} style={{ flex: 1 }} className="bg-bg">
+      <KeyboardAvoidingView
+        className="flex-1"
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
+      >
+        <RoomVideoPlayer
+          ref={playerHandleRef}
+          room={room}
+          activeMedia={activeMedia}
+          activeDownload={activeDownload}
+          isHost={isHost}
+          onDispatchCommand={handleDispatchCommand}
+          onDownloadMedia={handleDownloadMedia}
+          onRefreshRoom={refetch}
+        />
+
+        <RoomHeader
+          room={room}
+          isHost={isHost}
+          isLeaving={isLeaving}
+          activeSection={activeSection}
+          unreadChatCount={unreadChatCount}
+          mediaCount={roomMedia.length}
+          memberCount={participants.length}
+          onSelectSection={handleSelectSection}
+          onLeave={() => {
+            void handleLeave();
+          }}
+          onEndRoom={handleEndRoom}
+        />
+
+        {activeSection === "chat" ? (
+          <RoomChatSection
+            messages={chatMessages}
+            currentGuestId={identity?.guestId}
+            onSendMessage={handleSendChat}
+          />
+        ) : activeSection === "media" ? (
+          <RoomMediaSection
+            room={room}
+            media={roomMedia}
+            downloads={downloads}
+            isHost={isHost}
+            currentGuestId={identity?.guestId}
+            onOpenAddMedia={() => setIsAddMediaOpen(true)}
+            onPlayMedia={(item) => {
+              void handlePlayMedia(item);
+            }}
+            onDownloadMedia={(item) => {
+              void handleDownloadMedia(item);
+            }}
+            onPauseDownload={(downloadId) => {
+              void pauseDownload(downloadId);
+            }}
+            onResumeDownload={(downloadId) => {
+              void resumeDownload(downloadId);
+            }}
+            onRemoveMedia={handleRemoveMedia}
+          />
+        ) : (
+          <RoomMembersSection
+            participants={participants}
+            onlineGuestIds={onlineGuestIds}
+            currentGuestId={identity?.guestId}
+            isHost={isHost}
+            onTransferHost={handleTransferHost}
+          />
+        )}
+      </KeyboardAvoidingView>
+
+      <AddRoomMediaBottomSheet
+        visible={isAddMediaOpen}
+        onClose={() => setIsAddMediaOpen(false)}
+        onAddToRoom={handleAddFromLibrary}
+      />
+    </SafeAreaView>
+  );
+}
