@@ -7,10 +7,10 @@ import {
   RoomVideoPlayer,
   type RoomVideoPlayerHandle,
 } from "@/components/room/RoomVideoPlayer";
+import { Skeleton } from "@/components/ui/Skeleton";
 import { queryKeys } from "@/hooks/queryKeys";
 import { useDownloads } from "@/hooks/useDownloads";
 import { useRoom } from "@/hooks/useRoom";
-import { THEME } from "@/lib/theme";
 import {
   addRoomMedia,
   endRoom,
@@ -30,12 +30,11 @@ import { useQueryClient } from "@tanstack/react-query";
 import { router, useLocalSearchParams } from "expo-router";
 import { useCallback, useMemo, useRef, useState } from "react";
 import {
-  ActivityIndicator,
   Alert,
   KeyboardAvoidingView,
-  Platform,
   Pressable,
   Text,
+  View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
@@ -55,12 +54,18 @@ export default function RoomScreen() {
   const handleRoomEnded = useCallback(() => {
     if (hasHandledEndRef.current) return;
     hasHandledEndRef.current = true;
+    if (id) {
+      void queryClient.cancelQueries({ queryKey: queryKeys.roomDetails(id) });
+      queryClient.removeQueries({ queryKey: queryKeys.roomDetails(id) });
+    }
     void queryClient.invalidateQueries({ queryKey: queryKeys.publicRooms });
-    Alert.alert("Room Ended", "The host has closed this room.", [
-      { text: "OK", onPress: () => router.replace("/(tabs)") },
-    ]);
-    router.replace("/(tabs)");
-  }, [queryClient]);
+    if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.replace("/(tabs)");
+    }
+    Alert.alert("Room Ended", "The host has closed this room.");
+  }, [id, queryClient]);
 
   const handleBecameHost = useCallback(() => {
     Alert.alert(
@@ -83,6 +88,7 @@ export default function RoomScreen() {
     isHost,
     identity,
     onlineGuestIds,
+    realtimeStatus,
     chatMessages,
     isLoading,
     error,
@@ -144,13 +150,14 @@ export default function RoomScreen() {
           senderName: identity.displayName,
         }).catch(() => {});
       }
-      await updateRoomState(room.id, {
-        playbackStatus: nextStatus,
-        playbackPosition: nextPosition,
-      }).catch(() => {});
-      await sendRoomUpdated("status").catch(() => {});
+      if (type !== "sync_state") {
+        await updateRoomState(room.id, {
+          playbackStatus: nextStatus,
+          playbackPosition: nextPosition,
+        }).catch(() => {});
+      }
     },
-    [identity, room, sendPlaybackCommand, sendRoomUpdated]
+    [identity, room, sendPlaybackCommand]
   );
 
   const handleDownloadMedia = useCallback(
@@ -354,9 +361,32 @@ export default function RoomScreen() {
 
   if (isLoading && !room) {
     return (
-      <SafeAreaView className="flex-1 items-center justify-center bg-bg">
-        <ActivityIndicator color={THEME.accent} />
-        <Text className="mt-3 text-sm text-secondary">Loading room...</Text>
+      <SafeAreaView edges={["top"]} className="flex-1 bg-bg">
+        <View style={{ width: "100%", aspectRatio: 16 / 9 }} className="bg-black">
+          <Skeleton className="h-full w-full rounded-none" />
+        </View>
+        <View className="gap-3 border-b border-border bg-surface px-4 py-3.5">
+          <View className="flex-row items-center justify-between">
+            <View className="gap-1.5">
+              <Skeleton className="h-4 w-36" />
+              <Skeleton className="h-3 w-20" />
+            </View>
+            <View className="flex-row gap-2">
+              <Skeleton className="h-8 w-8 rounded-lg" />
+              <Skeleton className="h-8 w-16 rounded-lg" />
+            </View>
+          </View>
+          <View className="flex-row gap-4 pt-1">
+            <Skeleton className="h-4 w-14" />
+            <Skeleton className="h-4 w-16" />
+            <Skeleton className="h-4 w-20" />
+          </View>
+        </View>
+        <View className="flex-1 gap-3 px-4 py-4">
+          <Skeleton className="h-10 w-52 rounded-2xl" />
+          <Skeleton className="h-10 w-44 self-end rounded-2xl" />
+          <Skeleton className="h-10 w-60 rounded-2xl" />
+        </View>
       </SafeAreaView>
     );
   }
@@ -388,7 +418,7 @@ export default function RoomScreen() {
     <SafeAreaView edges={["top"]} style={{ flex: 1 }} className="bg-bg">
       <KeyboardAvoidingView
         className="flex-1"
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
+        behavior="padding"
       >
         <RoomVideoPlayer
           ref={playerHandleRef}
@@ -396,6 +426,9 @@ export default function RoomScreen() {
           activeMedia={activeMedia}
           activeDownload={activeDownload}
           isHost={isHost}
+          realtimeStatus={realtimeStatus}
+          latestChatMessage={chatMessages[chatMessages.length - 1] ?? null}
+          currentGuestId={identity?.guestId}
           onDispatchCommand={handleDispatchCommand}
           onDownloadMedia={handleDownloadMedia}
           onRefreshRoom={refetch}

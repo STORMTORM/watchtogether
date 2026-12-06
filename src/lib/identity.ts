@@ -113,6 +113,48 @@ export async function initializeIdentity(): Promise<IdentityResult> {
 }
 
 /**
+ * Updates the user's custom username while preserving their permanent UUID.
+ */
+export async function updateProfileUsername(
+  guestId: string,
+  rawUsername: string
+): Promise<Profile> {
+  const candidate = rawUsername.trim();
+  if (candidate.length < 2) {
+    throw new Error("Username must be at least 2 characters.");
+  }
+  if (candidate.length > 24) {
+    throw new Error("Username must be 24 characters or fewer.");
+  }
+
+  const client = requireSupabase();
+  const { data, error } = await client
+    .from("profiles")
+    .update({
+      username: candidate,
+      last_seen_at: new Date().toISOString(),
+    })
+    .eq("id", guestId)
+    .select("*")
+    .single();
+
+  if (error) {
+    if (error.code === "23505") {
+      throw new Error("That username is already taken. Try another.");
+    }
+    throw new Error(error.message ?? "Failed to update username");
+  }
+
+  if (!data) {
+    throw new Error("Failed to update username");
+  }
+
+  lastSeenUpdatedAtMs = Date.now();
+  hasPendingLastSeenRetry = false;
+  return data as Profile;
+}
+
+/**
  * Regenerates the user's random username while preserving their permanent UUID.
  */
 export async function regenerateProfileUsername(

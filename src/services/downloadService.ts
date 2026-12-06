@@ -217,16 +217,26 @@ export async function loadDownloads(): Promise<LocalDownloadItem[]> {
       if (item.status === "downloading") {
         const file = new File(item.localUri);
         const size = file.exists ? (file.size ?? 0) : 0;
-        if (size > 32 * 1024) {
+        if (item.totalBytes > 0 && size >= item.totalBytes) {
           return {
             ...item,
             status: "completed" as const,
             progress: 1,
             bytesWritten: size,
             totalBytes: size,
+            etaSeconds: null,
           };
         }
-        return { ...item, status: "paused" as const };
+        return {
+          ...item,
+          status: "paused" as const,
+          bytesWritten: size,
+          progress:
+            item.totalBytes > 0
+              ? Math.min(1, Math.max(0, size / item.totalBytes))
+              : 0,
+          etaSeconds: null,
+        };
       }
       return item;
     });

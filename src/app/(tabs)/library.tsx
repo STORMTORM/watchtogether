@@ -48,20 +48,19 @@ export default function LibraryScreen() {
 
   return (
     <SafeAreaView edges={["top"]} style={{ flex: 1 }} className="bg-bg">
+      <View className="bg-bg px-5 pb-3 pt-4">
+        <Text className="text-3xl font-bold tracking-tight text-primary">
+          Library
+        </Text>
+      </View>
+
       <FlatList
         data={gridData}
         keyExtractor={(cell) => cell.id}
         numColumns={2}
         className="flex-1"
         columnWrapperClassName="gap-3"
-        contentContainerClassName="gap-4 px-5 pb-10 pt-4"
-        ListHeaderComponent={
-          <View className="pb-1">
-            <Text className="text-3xl font-bold tracking-tight text-primary">
-              Library
-            </Text>
-          </View>
-        }
+        contentContainerClassName="gap-4 px-5 pb-10 pt-2"
         renderItem={({ item: cell }) => {
           if (cell.kind === "spacer") {
             return <View style={{ flex: 1 }} />;

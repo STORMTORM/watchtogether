@@ -8,9 +8,12 @@ import type {
   PlaybackCommandPayload,
   PlaybackStatus,
   Room,
+  RoomChatMessage,
   RoomMediaItem,
 } from "@/types/room";
 import { useEvent, useEventListener } from "expo";
+import * as Haptics from "expo-haptics";
+import { activateKeepAwakeAsync, deactivateKeepAwake } from "expo-keep-awake";
 import * as ScreenOrientation from "expo-screen-orientation";
 import { useVideoPlayer, VideoView } from "expo-video";
 import {
@@ -22,6 +25,8 @@ import {
   Minimize2,
   Pause,
   Play,
+  RotateCcw,
+  RotateCw,
 } from "lucide-react-native";
 import {
   forwardRef,
@@ -43,6 +48,11 @@ import {
   View,
 } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
+import Animated, {
+  useAnimatedStyle,
+  useSharedValue,
+  withTiming,
+} from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 export interface RoomVideoPlayerHandle {
@@ -55,6 +65,9 @@ interface RoomVideoPlayerProps {
   activeMedia: RoomMediaItem | null;
   activeDownload?: LocalDownloadItem;
   isHost: boolean;
+  realtimeStatus: string;
+  latestChatMessage?: RoomChatMessage | null;
+  currentGuestId?: string;
   onDispatchCommand: (
     type: PlaybackCommandPayload["type"],
     nextStatus: PlaybackStatus,
@@ -83,6 +96,9 @@ export const RoomVideoPlayer = forwardRef<
     activeMedia,
     activeDownload,
     isHost,
+    realtimeStatus,
+    latestChatMessage,
+    currentGuestId,
     onDispatchCommand,
     onDownloadMedia,
     onRefreshRoom,
@@ -93,6 +109,15 @@ export const RoomVideoPlayer = forwardRef<
   const hasSeededRef = useRef(false);
   const startedDownloadRef = useRef(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const seekIndicatorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
+  const chatPopupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastSeenChatIdRef = useRef<string | null>(
+    latestChatMessage?.id ?? null
+  );
+  const hasSubscribedOnceRef = useRef(realtimeStatus === "SUBSCRIBED");
+  const prevRealtimeStatusRef = useRef(realtimeStatus);
   const roomRef = useRef(room);
   useEffect(() => {
     roomRef.current = room;
@@ -105,7 +130,27 @@ export const RoomVideoPlayer = forwardRef<
   const [durationSeconds, setDurationSeconds] = useState(0);
   const [scrubPosition, setScrubPosition] = useState<number | null>(null);
   const [trackWidth, setTrackWidth] = useState(1);
-  const [actionToast, setActionToast] = useState<string | null>(null);
+  const [playerWidth, setPlayerWidth] = useState(320);
+  const [actionToast, setActionToast] = useState<{
+    type: "play" | "pause" | "seek";
+    actor: string;
+    detail?: string;
+  } | null>(null);
+  const toastOpacity = useSharedValue(0);
+  const toastTranslateY = useSharedValue(-6);
+  const [chatPopup, setChatPopup] = useState<{
+    senderName: string;
+    text: string;
+  } | null>(null);
+  const chatPopupOpacity = useSharedValue(0);
+  const chatPopupTranslateY = useSharedValue(8);
+  const [seekIndicator, setSeekIndicator] = useState<{
+    side: "left" | "right";
+    seconds: number;
+  } | null>(null);
+  const seekIndicatorOpacity = useSharedValue(0);
+  const dragY = useSharedValue(0);
+  const controlsOpacity = useSharedValue(1);
 
   const localVideoUri =
     activeDownload?.status === "completed" ? activeDownload.localUri : null;
@@ -176,15 +221,83 @@ export const RoomVideoPlayer = forwardRef<
     }
   }, [localVideoUri, player.status, room.playback_status, syncInitialPlayback]);
 
-  const showToast = useCallback((text: string) => {
-    setActionToast(text);
-    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setActionToast(null), 1800);
-  }, []);
+  const showToast = useCallback(
+    (toast: { type: "play" | "pause" | "seek"; actor: string; detail?: string }) => {
+      setActionToast(toast);
+      toastOpacity.value = withTiming(1, { duration: 160 });
+      toastTranslateY.value = withTiming(0, { duration: 180 });
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = setTimeout(() => {
+        toastOpacity.value = withTiming(0, { duration: 200 });
+        toastTranslateY.value = withTiming(-4, { duration: 200 });
+        toastTimerRef.current = setTimeout(() => setActionToast(null), 210);
+      }, 1350);
+    },
+    [toastOpacity, toastTranslateY]
+  );
+
+  const animatedToastStyle = useAnimatedStyle(() => ({
+    opacity: toastOpacity.value,
+    transform: [{ translateY: toastTranslateY.value }],
+  }));
+
+  const animatedChatPopupStyle = useAnimatedStyle(() => ({
+    opacity: chatPopupOpacity.value,
+    transform: [{ translateY: chatPopupTranslateY.value }],
+  }));
+
+  useEffect(() => {
+    if (!isFullscreen) {
+      if (chatPopupTimerRef.current) clearTimeout(chatPopupTimerRef.current);
+      setChatPopup(null);
+      if (latestChatMessage) {
+        lastSeenChatIdRef.current = latestChatMessage.id;
+      }
+      return;
+    }
+    if (!latestChatMessage || latestChatMessage.id === lastSeenChatIdRef.current) {
+      return;
+    }
+    lastSeenChatIdRef.current = latestChatMessage.id;
+
+    if (
+      latestChatMessage.kind !== "chat" ||
+      (currentGuestId && latestChatMessage.senderGuestId === currentGuestId)
+    ) {
+      return;
+    }
+
+    setChatPopup({
+      senderName: latestChatMessage.senderName ?? "Someone",
+      text: latestChatMessage.text,
+    });
+    chatPopupOpacity.value = withTiming(1, { duration: 180 });
+    chatPopupTranslateY.value = withTiming(0, { duration: 200 });
+
+    if (chatPopupTimerRef.current) clearTimeout(chatPopupTimerRef.current);
+    chatPopupTimerRef.current = setTimeout(() => {
+      chatPopupOpacity.value = withTiming(0, { duration: 220 });
+      chatPopupTranslateY.value = withTiming(6, { duration: 220 });
+      chatPopupTimerRef.current = setTimeout(() => setChatPopup(null), 230);
+    }, 3500);
+  }, [
+    chatPopupOpacity,
+    chatPopupTranslateY,
+    currentGuestId,
+    isFullscreen,
+    latestChatMessage,
+  ]);
 
   useEffect(() => {
     return () => {
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (seekIndicatorTimerRef.current) {
+        clearTimeout(seekIndicatorTimerRef.current);
+      }
+      if (chatPopupTimerRef.current) {
+        clearTimeout(chatPopupTimerRef.current);
+      }
+      void deactivateKeepAwake("room-playback").catch(() => {});
       void ScreenOrientation.lockAsync(
         ScreenOrientation.OrientationLock.PORTRAIT_UP
       ).catch(() => {});
@@ -197,18 +310,30 @@ export const RoomVideoPlayer = forwardRef<
       applyRemoteCommand: (payload: PlaybackCommandPayload) => {
         const actor = payload.senderName ?? "Someone";
         if (payload.type === "seek") {
-          showToast(`${actor} seeked to ${formatTimestamp(payload.position)}`);
+          showToast({
+            type: "seek",
+            actor,
+            detail: formatTimestamp(payload.position),
+          });
         } else if (payload.type === "play") {
-          showToast(`${actor} resumed`);
+          showToast({ type: "play", actor });
         } else if (payload.type === "pause") {
-          showToast(`${actor} paused`);
+          showToast({ type: "pause", actor });
         }
 
+        const sentMs = payload.sentAt ? Date.parse(payload.sentAt) : NaN;
+        const transitSeconds =
+          payload.playbackStatus === "playing" && !Number.isNaN(sentMs)
+            ? Math.min(5, Math.max(0, (Date.now() - sentMs) / 1000))
+            : 0;
+        const targetPosition = payload.position + transitSeconds;
+
+        const driftThreshold = payload.type === "sync_state" ? 1.5 : 1.2;
         if (
           payload.type === "seek" ||
-          Math.abs((player.currentTime ?? 0) - payload.position) > 1.2
+          Math.abs((player.currentTime ?? 0) - targetPosition) > driftThreshold
         ) {
-          player.seekBy(payload.position - (player.currentTime ?? 0));
+          player.seekBy(targetPosition - (player.currentTime ?? 0));
         }
 
         if (payload.playbackStatus === "playing") {
@@ -231,6 +356,51 @@ export const RoomVideoPlayer = forwardRef<
     return () => clearTimeout(timer);
   }, [isPlaying, showControls, controlsTick, scrubPosition]);
 
+  // Keep screen awake while video is playing
+  useEffect(() => {
+    if (!isPlaying || !localVideoUri) {
+      void deactivateKeepAwake("room-playback").catch(() => {});
+      return;
+    }
+    void activateKeepAwakeAsync("room-playback").catch(() => {});
+    return () => {
+      void deactivateKeepAwake("room-playback").catch(() => {});
+    };
+  }, [isPlaying, localVideoUri]);
+
+  // Host periodic drift heartbeat over Realtime Broadcast (zero DB writes)
+  useEffect(() => {
+    if (
+      !isHost ||
+      !isPlaying ||
+      !localVideoUri ||
+      realtimeStatus !== "SUBSCRIBED"
+    ) {
+      return;
+    }
+    const timer = setInterval(() => {
+      void onDispatchCommand("sync_state", "playing", player.currentTime ?? 0);
+    }, 12000);
+    return () => clearInterval(timer);
+  }, [isHost, isPlaying, localVideoUri, onDispatchCommand, player, realtimeStatus]);
+
+  const resyncFromRoom = useCallback(() => {
+    if (!localVideoUri) return;
+    void onRefreshRoom().then(() => {
+      const latestRoom = roomRef.current;
+      if (!latestRoom) return;
+      const targetPos = getLiveRoomPosition(latestRoom);
+      if (Math.abs((player.currentTime ?? 0) - targetPos) > 1.2) {
+        player.seekBy(targetPos - (player.currentTime ?? 0));
+      }
+      if (latestRoom.playback_status === "playing") {
+        player.play();
+      } else {
+        player.pause();
+      }
+    });
+  }, [localVideoUri, onRefreshRoom, player]);
+
   // Resync when returning to foreground
   useEffect(() => {
     if (!localVideoUri) return;
@@ -238,49 +408,61 @@ export const RoomVideoPlayer = forwardRef<
     const sub = AppState.addEventListener(
       "change",
       (nextState: AppStateStatus) => {
-        if (nextState !== "active") return;
-        void onRefreshRoom().then(() => {
-          const latestRoom = roomRef.current;
-          if (!latestRoom) return;
-          const targetPos = getLiveRoomPosition(latestRoom);
-          if (Math.abs((player.currentTime ?? 0) - targetPos) > 1.2) {
-            player.seekBy(targetPos - (player.currentTime ?? 0));
-          }
-          if (latestRoom.playback_status === "playing") {
-            player.play();
-          } else {
-            player.pause();
-          }
-        });
+        if (nextState === "active") {
+          resyncFromRoom();
+        }
       }
     );
 
     return () => sub.remove();
-  }, [localVideoUri, onRefreshRoom, player]);
+  }, [localVideoUri, resyncFromRoom]);
+
+  // Resync when Realtime reconnects after a drop
+  useEffect(() => {
+    const prevStatus = prevRealtimeStatusRef.current;
+    prevRealtimeStatusRef.current = realtimeStatus;
+
+    if (realtimeStatus === "SUBSCRIBED") {
+      if (hasSubscribedOnceRef.current && prevStatus !== "SUBSCRIBED") {
+        resyncFromRoom();
+      }
+      hasSubscribedOnceRef.current = true;
+    }
+  }, [realtimeStatus, resyncFromRoom]);
 
   const bumpControls = useCallback(() => {
     setShowControls(true);
     setControlsTick((t) => t + 1);
   }, []);
 
+  const enterFullscreen = useCallback(() => {
+    dragY.value = 0;
+    controlsOpacity.value = 0;
+    setShowControls(false);
+    setIsFullscreen(true);
+    void ScreenOrientation.lockAsync(
+      ScreenOrientation.OrientationLock.LANDSCAPE
+    ).catch(() => {});
+  }, [controlsOpacity, dragY]);
+
   const exitFullscreen = useCallback(() => {
+    dragY.value = 0;
+    controlsOpacity.value = 0;
+    setShowControls(false);
     setIsFullscreen(false);
     void ScreenOrientation.lockAsync(
       ScreenOrientation.OrientationLock.PORTRAIT_UP
     ).catch(() => {});
-  }, []);
+  }, [controlsOpacity, dragY]);
 
   const toggleFullscreen = useCallback(() => {
-    bumpControls();
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     if (isFullscreen) {
       exitFullscreen();
     } else {
-      setIsFullscreen(true);
-      void ScreenOrientation.lockAsync(
-        ScreenOrientation.OrientationLock.LANDSCAPE
-      ).catch(() => {});
+      enterFullscreen();
     }
-  }, [bumpControls, exitFullscreen, isFullscreen]);
+  }, [enterFullscreen, exitFullscreen, isFullscreen]);
 
   const displayedPosition = scrubPosition ?? currentTime ?? 0;
 
@@ -300,6 +482,7 @@ export const RoomVideoPlayer = forwardRef<
 
   const handleTogglePlay = useCallback(() => {
     if (!localVideoUri) return;
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     bumpControls();
     const nextStatus: PlaybackStatus = isPlaying ? "paused" : "playing";
     if (nextStatus === "playing") {
@@ -321,9 +504,37 @@ export const RoomVideoPlayer = forwardRef<
     player,
   ]);
 
+  const animatedSeekIndicatorStyle = useAnimatedStyle(() => ({
+    opacity: seekIndicatorOpacity.value,
+  }));
+
+  const triggerSeekIndicator = useCallback(
+    (side: "left" | "right") => {
+      setSeekIndicator((prev) => ({
+        side,
+        seconds: prev && prev.side === side ? prev.seconds + 10 : 10,
+      }));
+      seekIndicatorOpacity.value = withTiming(1, { duration: 110 });
+      if (seekIndicatorTimerRef.current) {
+        clearTimeout(seekIndicatorTimerRef.current);
+      }
+      seekIndicatorTimerRef.current = setTimeout(() => {
+        seekIndicatorOpacity.value = withTiming(0, { duration: 200 });
+        seekIndicatorTimerRef.current = setTimeout(() => {
+          setSeekIndicator(null);
+        }, 210);
+      }, 500);
+    },
+    [seekIndicatorOpacity]
+  );
+
   const handleSeekBy = useCallback(
     (delta: number) => {
       if (!localVideoUri) return;
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(
+        () => {}
+      );
+      triggerSeekIndicator(delta < 0 ? "left" : "right");
       const maxDur =
         durationSeconds > 0 ? durationSeconds : (currentTime ?? 0) + 60;
       const nextPos = Math.max(
@@ -332,8 +543,78 @@ export const RoomVideoPlayer = forwardRef<
       );
       commitSeek(nextPos);
     },
-    [commitSeek, currentTime, durationSeconds, localVideoUri]
+    [commitSeek, currentTime, durationSeconds, localVideoUri, triggerSeekIndicator]
   );
+
+  const surfaceGesture = useMemo(() => {
+    const verticalPan = Gesture.Pan()
+      .activeOffsetY([-14, 14])
+      .failOffsetX([-20, 20])
+      .runOnJS(true)
+      .onUpdate((e) => {
+        if (!localVideoUri) return;
+        if (!isFullscreen && e.translationY < 0) {
+          dragY.value = Math.max(-180, e.translationY);
+        } else if (isFullscreen && e.translationY > 0) {
+          dragY.value = Math.min(280, e.translationY);
+        }
+      })
+      .onEnd((e) => {
+        if (!localVideoUri) {
+          dragY.value = withTiming(0, { duration: 180 });
+          return;
+        }
+        if (!isFullscreen && e.translationY < -70) {
+          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(
+            () => {}
+          );
+          enterFullscreen();
+        } else if (isFullscreen && e.translationY > 90) {
+          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(
+            () => {}
+          );
+          exitFullscreen();
+        } else {
+          dragY.value = withTiming(0, { duration: 180 });
+        }
+      })
+      .onFinalize((_e, success) => {
+        if (!success) {
+          dragY.value = withTiming(0, { duration: 180 });
+        }
+      });
+
+    const doubleTap = Gesture.Tap()
+      .numberOfTaps(2)
+      .maxDuration(250)
+      .runOnJS(true)
+      .onEnd((e) => {
+        if (!localVideoUri) return;
+        const side = e.x < playerWidth / 2 ? "left" : "right";
+        handleSeekBy(side === "left" ? -10 : 10);
+      });
+
+    const singleTap = Gesture.Tap()
+      .numberOfTaps(1)
+      .runOnJS(true)
+      .onEnd(() => {
+        setShowControls((prev) => {
+          const next = !prev;
+          if (next) setControlsTick((t) => t + 1);
+          return next;
+        });
+      });
+
+    return Gesture.Race(verticalPan, Gesture.Exclusive(doubleTap, singleTap));
+  }, [
+    dragY,
+    enterFullscreen,
+    exitFullscreen,
+    handleSeekBy,
+    isFullscreen,
+    localVideoUri,
+    playerWidth,
+  ]);
 
   const posFromX = useCallback(
     (x: number) => {
@@ -348,6 +629,7 @@ export const RoomVideoPlayer = forwardRef<
     const pan = Gesture.Pan()
       .runOnJS(true)
       .onBegin((e) => {
+        void Haptics.selectionAsync().catch(() => {});
         bumpControls();
         setScrubPosition(posFromX(e.x));
       })
@@ -366,6 +648,7 @@ export const RoomVideoPlayer = forwardRef<
     const tap = Gesture.Tap()
       .runOnJS(true)
       .onEnd((e) => {
+        void Haptics.selectionAsync().catch(() => {});
         commitSeek(posFromX(e.x));
       });
 
@@ -376,11 +659,55 @@ export const RoomVideoPlayer = forwardRef<
     setTrackWidth(Math.max(1, e.nativeEvent.layout.width));
   };
 
+  const handleSurfaceLayout = (e: LayoutChangeEvent) => {
+    setPlayerWidth(Math.max(1, e.nativeEvent.layout.width));
+  };
+
   const progressPct =
     durationSeconds > 0
       ? Math.min(100, Math.max(0, (displayedPosition / durationSeconds) * 100))
       : 0;
   const isVideoLoading = Boolean(localVideoUri) && loadedUri !== localVideoUri;
+  const controlsVisible = showControls && !isVideoLoading;
+
+  useEffect(() => {
+    controlsOpacity.value = withTiming(controlsVisible ? 1 : 0, {
+      duration: 200,
+    });
+  }, [controlsVisible, controlsOpacity]);
+
+  const animatedControlsStyle = useAnimatedStyle(() => ({
+    opacity: controlsOpacity.value,
+  }));
+
+  const animatedPortraitStyle = useAnimatedStyle(() => {
+    const upProgress = Math.min(1, Math.max(0, -dragY.value / 140));
+    return {
+      transform: [
+        { translateY: dragY.value * 0.22 },
+        { scale: 1 + upProgress * 0.1 },
+      ],
+    };
+  });
+
+  const animatedFullscreenBackdropStyle = useAnimatedStyle(() => {
+    const pullProgress = Math.min(1, Math.max(0, dragY.value / 240));
+    return {
+      opacity: 1 - pullProgress * 0.55,
+    };
+  });
+
+  const animatedFullscreenSurfaceStyle = useAnimatedStyle(() => {
+    const pullProgress = Math.min(1, Math.max(0, dragY.value / 240));
+    return {
+      borderRadius: pullProgress * 18,
+      overflow: "hidden" as const,
+      transform: [
+        { translateY: dragY.value * 0.45 },
+        { scale: 1 - pullProgress * 0.2 },
+      ],
+    };
+  });
 
   const renderPlayerSurface = (fullscreen: boolean) => (
     <>
@@ -392,31 +719,124 @@ export const RoomVideoPlayer = forwardRef<
         allowsPictureInPicture
       />
 
-      <Pressable
-        onPress={() => {
-          setShowControls((prev) => {
-            const next = !prev;
-            if (next) setControlsTick((t) => t + 1);
-            return next;
-          });
-        }}
-        className="absolute inset-0"
-        style={{
-          backgroundColor: showControls ? "rgba(0,0,0,0.45)" : "transparent",
-        }}
-      />
-
-      {actionToast ? (
+      <GestureDetector gesture={surfaceGesture}>
         <View
-          pointerEvents="none"
-          className="absolute left-0 right-0 top-3 items-center"
+          onLayout={handleSurfaceLayout}
+          className="absolute inset-0"
         >
-          <View className="rounded-full bg-black/75 px-3 py-1">
-            <Text className="text-[11px] font-medium text-primary">
-              {actionToast}
+          <Animated.View
+            pointerEvents="none"
+            style={[
+              { flex: 1, backgroundColor: "rgba(0,0,0,0.45)" },
+              animatedControlsStyle,
+            ]}
+          />
+        </View>
+      </GestureDetector>
+
+      {seekIndicator ? (
+        <Animated.View
+          pointerEvents="none"
+          style={animatedSeekIndicatorStyle}
+          className={`absolute bottom-0 top-0 items-center justify-center ${
+            seekIndicator.side === "left" ? "left-[16%]" : "right-[16%]"
+          }`}
+        >
+          <View className="items-center gap-1">
+            {seekIndicator.side === "left" ? (
+              <ChevronsLeft size={22} color="#FFFFFF" />
+            ) : (
+              <ChevronsRight size={22} color="#FFFFFF" />
+            )}
+            <Text
+              style={{
+                textShadowColor: "rgba(0,0,0,0.75)",
+                textShadowOffset: { width: 0, height: 1 },
+                textShadowRadius: 4,
+              }}
+              className="text-[11px] font-medium text-white/95"
+            >
+              {seekIndicator.seconds} seconds
             </Text>
           </View>
-        </View>
+        </Animated.View>
+      ) : null}
+
+      {actionToast ? (
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            { top: fullscreen ? Math.max(insets.top, 14) : 10 },
+            animatedToastStyle,
+          ]}
+          className="absolute left-0 right-0 items-center"
+        >
+          <View className="flex-row items-center gap-1.5 rounded-full border border-white/10 bg-black/70 px-2.5 py-1">
+            {actionToast.type === "play" ? (
+              <Play size={10} color={THEME.accent} fill={THEME.accent} />
+            ) : actionToast.type === "pause" ? (
+              <Pause size={10} color={THEME.primary} fill={THEME.primary} />
+            ) : (
+              <ChevronsRight size={11} color={THEME.accent} />
+            )}
+            <Text
+              className="max-w-[120px] text-[11px] font-medium text-primary"
+              numberOfLines={1}
+            >
+              {actionToast.actor}
+            </Text>
+            {actionToast.detail ? (
+              <Text className="font-mono text-[11px] text-primary/70">
+                · {actionToast.detail}
+              </Text>
+            ) : null}
+          </View>
+        </Animated.View>
+      ) : null}
+
+      {fullscreen && chatPopup ? (
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            {
+              bottom: Math.max(insets.bottom, 16) + 44,
+              right: Math.max(insets.right, 20),
+              maxWidth: 240,
+              shadowColor: "#000",
+              shadowOpacity: 0.35,
+              shadowRadius: 12,
+              shadowOffset: { width: 0, height: 4 },
+            },
+            animatedChatPopupStyle,
+          ]}
+          className="absolute"
+        >
+          <View
+            style={{
+              backgroundColor: "rgba(22, 22, 24, 0.78)",
+              borderColor: "rgba(255, 255, 255, 0.14)",
+              borderWidth: 0.5,
+              borderRadius: 14,
+              paddingHorizontal: 12,
+              paddingVertical: 8,
+            }}
+          >
+            <Text
+              style={{ color: "rgba(255, 255, 255, 0.55)" }}
+              className="text-[11px] font-medium"
+              numberOfLines={1}
+            >
+              {chatPopup.senderName}
+            </Text>
+            <Text
+              style={{ color: "rgba(255, 255, 255, 0.95)" }}
+              className="mt-0.5 text-[13px] leading-[17px]"
+              numberOfLines={2}
+            >
+              {chatPopup.text}
+            </Text>
+          </View>
+        </Animated.View>
       ) : null}
 
       {isVideoLoading ? (
@@ -428,12 +848,42 @@ export const RoomVideoPlayer = forwardRef<
         </View>
       ) : null}
 
-      {showControls && !isVideoLoading ? (
-        <>
+      <Animated.View
+        pointerEvents={controlsVisible ? "box-none" : "none"}
+        style={animatedControlsStyle}
+        className="absolute inset-0"
+      >
+        {activeMedia?.title ? (
           <View
-            pointerEvents="box-none"
-            className="absolute inset-0 items-center justify-center"
+            pointerEvents="none"
+            style={{
+              top: fullscreen ? Math.max(insets.top, 14) : 10,
+              paddingHorizontal: fullscreen
+                ? Math.max(insets.left, insets.right, 32)
+                : 16,
+            }}
+            className="absolute left-0 right-0"
           >
+            <Text
+              style={{
+                textShadowColor: "rgba(0,0,0,0.75)",
+                textShadowOffset: { width: 0, height: 1 },
+                textShadowRadius: 3,
+              }}
+              className={`font-semibold text-primary ${
+                fullscreen ? "text-base" : "text-sm"
+              }`}
+              numberOfLines={1}
+            >
+              {activeMedia.title}
+            </Text>
+          </View>
+        ) : null}
+
+        <View
+          pointerEvents="box-none"
+          className="absolute inset-0 items-center justify-center"
+        >
             <View
               pointerEvents="box-none"
               className={`flex-row items-center justify-center ${
@@ -443,14 +893,29 @@ export const RoomVideoPlayer = forwardRef<
               <Pressable
                 onPress={() => handleSeekBy(-10)}
                 accessibilityLabel="Seek Backward 10s"
-                className={`items-center justify-center rounded-full bg-black/60 active:opacity-75 ${
-                  fullscreen ? "h-14 w-14" : "h-11 w-11"
+                style={{
+                  backgroundColor: "rgba(0, 0, 0, 0.35)",
+                  borderColor: "rgba(255, 255, 255, 0.14)",
+                  borderWidth: 0.5,
+                }}
+                className={`items-center justify-center rounded-full active:scale-95 active:opacity-75 ${
+                  fullscreen ? "h-13 w-13" : "h-11 w-11"
                 }`}
               >
-                <ChevronsLeft
-                  size={fullscreen ? 26 : 20}
-                  color={THEME.primary}
-                />
+                <View className="items-center justify-center">
+                  <RotateCcw
+                    size={fullscreen ? 26 : 22}
+                    strokeWidth={1.75}
+                    color={THEME.primary}
+                  />
+                  <Text
+                    className={`absolute font-bold text-primary ${
+                      fullscreen ? "pt-0.5 text-[9px]" : "pt-0.5 text-[8px]"
+                    }`}
+                  >
+                    10
+                  </Text>
+                </View>
               </Pressable>
 
               <Pressable
@@ -482,14 +947,29 @@ export const RoomVideoPlayer = forwardRef<
               <Pressable
                 onPress={() => handleSeekBy(10)}
                 accessibilityLabel="Seek Forward 10s"
-                className={`items-center justify-center rounded-full bg-black/60 active:opacity-75 ${
-                  fullscreen ? "h-14 w-14" : "h-11 w-11"
+                style={{
+                  backgroundColor: "rgba(0, 0, 0, 0.35)",
+                  borderColor: "rgba(255, 255, 255, 0.14)",
+                  borderWidth: 0.5,
+                }}
+                className={`items-center justify-center rounded-full active:scale-95 active:opacity-75 ${
+                  fullscreen ? "h-13 w-13" : "h-11 w-11"
                 }`}
               >
-                <ChevronsRight
-                  size={fullscreen ? 26 : 20}
-                  color={THEME.primary}
-                />
+                <View className="items-center justify-center">
+                  <RotateCw
+                    size={fullscreen ? 26 : 22}
+                    strokeWidth={1.75}
+                    color={THEME.primary}
+                  />
+                  <Text
+                    className={`absolute font-bold text-primary ${
+                      fullscreen ? "pt-0.5 text-[9px]" : "pt-0.5 text-[8px]"
+                    }`}
+                  >
+                    10
+                  </Text>
+                </View>
               </Pressable>
             </View>
           </View>
@@ -499,19 +979,28 @@ export const RoomVideoPlayer = forwardRef<
             style={{
               paddingHorizontal: fullscreen
                 ? Math.max(insets.left, insets.right, 32)
-                : 16,
-              paddingBottom: fullscreen ? Math.max(insets.bottom, 18) : 12,
+                : 0,
+              paddingBottom: fullscreen ? Math.max(insets.bottom, 18) : 0,
             }}
-            className="absolute bottom-0 left-0 right-0 gap-1.5"
+            className="absolute bottom-0 left-0 right-0"
           >
-            <View className="flex-row items-center justify-between">
+            <View
+              className={`flex-row items-center justify-between ${
+                fullscreen ? "pb-1.5" : "px-4 pb-1"
+              }`}
+            >
               <Text
-                className={`font-mono text-primary ${
-                  fullscreen ? "text-xs" : "text-[11px]"
+                style={{
+                  textShadowColor: "rgba(0,0,0,0.75)",
+                  textShadowOffset: { width: 0, height: 1 },
+                  textShadowRadius: 3,
+                }}
+                className={`font-mono font-semibold text-primary ${
+                  fullscreen ? "text-sm" : "text-xs"
                 }`}
               >
                 {formatTimestamp(displayedPosition)}{" "}
-                <Text className="text-secondary">
+                <Text className="font-medium text-primary/70">
                   / {formatTimestamp(durationSeconds)}
                 </Text>
               </Text>
@@ -533,10 +1022,19 @@ export const RoomVideoPlayer = forwardRef<
             </View>
 
             <GestureDetector gesture={scrubGesture}>
-              <View onLayout={handleTrackLayout} className="justify-center py-2">
-                <View className="h-1 overflow-visible rounded-full bg-white/25">
+              <View
+                onLayout={handleTrackLayout}
+                className={`justify-end ${fullscreen ? "py-2" : "pt-2"}`}
+              >
+                <View
+                  className={`h-1 overflow-visible bg-white/25 ${
+                    fullscreen ? "rounded-full" : ""
+                  }`}
+                >
                   <View
-                    className="h-full rounded-full bg-accent"
+                    className={`h-full bg-accent ${
+                      fullscreen ? "rounded-full" : ""
+                    }`}
                     style={{ width: `${progressPct}%` }}
                   />
                   <View
@@ -547,8 +1045,7 @@ export const RoomVideoPlayer = forwardRef<
               </View>
             </GestureDetector>
           </View>
-        </>
-      ) : null}
+      </Animated.View>
     </>
   );
 
@@ -556,10 +1053,12 @@ export const RoomVideoPlayer = forwardRef<
     <>
       <View
         style={{ width: "100%", aspectRatio: 16 / 9 }}
-        className="relative overflow-hidden bg-black"
+        className="relative z-20 bg-black"
       >
         {localVideoUri && !isFullscreen ? (
-          renderPlayerSurface(false)
+          <Animated.View style={[{ flex: 1 }, animatedPortraitStyle]}>
+            {renderPlayerSurface(false)}
+          </Animated.View>
         ) : localVideoUri && isFullscreen ? (
           <View className="flex-1 bg-black" />
         ) : activeMedia ? (
@@ -619,8 +1118,8 @@ export const RoomVideoPlayer = forwardRef<
 
       <Modal
         visible={isFullscreen && Boolean(localVideoUri)}
-        animationType="fade"
-        presentationStyle="fullScreen"
+        transparent
+        animationType="none"
         statusBarTranslucent
         supportedOrientations={[
           "landscape",
@@ -630,8 +1129,26 @@ export const RoomVideoPlayer = forwardRef<
         ]}
         onRequestClose={exitFullscreen}
       >
-        <View className="relative flex-1 bg-black">
-          {localVideoUri && isFullscreen ? renderPlayerSurface(true) : null}
+        <View className="relative flex-1">
+          <Animated.View
+            pointerEvents="none"
+            style={[
+              {
+                position: "absolute",
+                top: 0,
+                right: 0,
+                bottom: 0,
+                left: 0,
+                backgroundColor: "#000000",
+              },
+              animatedFullscreenBackdropStyle,
+            ]}
+          />
+          <Animated.View
+            style={[{ flex: 1 }, animatedFullscreenSurfaceStyle]}
+          >
+            {localVideoUri && isFullscreen ? renderPlayerSurface(true) : null}
+          </Animated.View>
         </View>
       </Modal>
     </>

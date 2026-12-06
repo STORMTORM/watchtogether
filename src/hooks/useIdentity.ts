@@ -3,6 +3,7 @@ import {
   initializeIdentity,
   regenerateProfileUsername,
   touchLastSeen,
+  updateProfileUsername,
 } from "@/lib/identity";
 import { isSupabaseConfigured } from "@/lib/supabase";
 import type { IdentityContextValue, IdentityResult } from "@/types/profile";
@@ -78,9 +79,38 @@ export function IdentityProvider({ children }: { children: ReactNode }) {
     },
   });
 
+  const updateUsernameMutation = useMutation({
+    mutationFn: async (nextUsername: string) => {
+      if (!guestId) {
+        throw new Error("Identity not initialized");
+      }
+      return updateProfileUsername(guestId, nextUsername);
+    },
+    onSuccess: (updatedProfile) => {
+      queryClient.setQueryData<IdentityResult | undefined>(
+        queryKeys.guestIdentity,
+        (prev) =>
+          prev
+            ? {
+                ...prev,
+                username: updatedProfile.username,
+                profile: updatedProfile,
+              }
+            : undefined
+      );
+    },
+  });
+
   const regenerateUsername = useCallback(async () => {
     await regenerateMutation.mutateAsync();
   }, [regenerateMutation]);
+
+  const updateUsername = useCallback(
+    async (nextUsername: string) => {
+      await updateUsernameMutation.mutateAsync(nextUsername);
+    },
+    [updateUsernameMutation]
+  );
 
   const retryInitialization = useCallback(async () => {
     await refetchIdentity();
@@ -98,7 +128,9 @@ export function IdentityProvider({ children }: { children: ReactNode }) {
     isLoading: isSupabaseConfigured ? identityQuery.isLoading : false,
     initializationError,
     isRegenerating: regenerateMutation.isPending,
+    isUpdatingUsername: updateUsernameMutation.isPending,
     regenerateUsername,
+    updateUsername,
     retryInitialization,
   };
 

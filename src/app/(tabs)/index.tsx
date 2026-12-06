@@ -1,5 +1,7 @@
 import { CreateRoomBottomSheet } from "@/components/room/CreateRoomBottomSheet";
+import { EditUsernameBottomSheet } from "@/components/room/EditUsernameBottomSheet";
 import { JoinRoomBottomSheet } from "@/components/room/JoinRoomBottomSheet";
+import { Skeleton } from "@/components/ui/Skeleton";
 import { SurfaceCard } from "@/components/ui/SurfaceCard";
 import { queryKeys } from "@/hooks/queryKeys";
 import { useIdentity } from "@/hooks/useIdentity";
@@ -9,8 +11,9 @@ import { THEME } from "@/lib/theme";
 import { fetchRoomDetails, joinRoomByCode } from "@/services/roomService";
 import type { Room } from "@/types/room";
 import { useQueryClient } from "@tanstack/react-query";
+import * as Haptics from "expo-haptics";
 import { router } from "expo-router";
-import { Globe, Hash, Plus, RefreshCw, Users } from "lucide-react-native";
+import { Globe, Hash, Pencil, Plus, Users } from "lucide-react-native";
 import { useState } from "react";
 import {
   ActivityIndicator,
@@ -26,22 +29,19 @@ export default function HomeScreen() {
 	const queryClient = useQueryClient();
 	const {
 		username,
-		isRegenerating,
-		regenerateUsername,
 		initializationError,
 		retryInitialization,
 	} = useIdentity();
 	const {
 		data: publicRooms = [],
 		isLoading,
-		isRefetching,
-		refetch,
 		error,
 	} = usePublicRooms();
 
 	const [joiningRoomId, setJoiningRoomId] = useState<string | null>(null);
 	const [isCreateOpen, setIsCreateOpen] = useState(false);
 	const [isJoinOpen, setIsJoinOpen] = useState(false);
+	const [isEditUsernameOpen, setIsEditUsernameOpen] = useState(false);
 
 	const handleJoinPublicRoom = async (room: Room) => {
 		if (!isSupabaseConfigured) {
@@ -72,47 +72,40 @@ export default function HomeScreen() {
 
 	return (
 		<SafeAreaView edges={["top"]} style={{ flex: 1 }} className="bg-bg">
+			{/* Sticky Header */}
+			<View className="flex-row items-center justify-between gap-3 bg-bg px-5 pb-3 pt-4">
+				<Text className="text-3xl font-bold tracking-tight text-primary">
+					WatchTogether
+				</Text>
+				{username ? (
+					<Pressable
+						onPress={() => {
+							void Haptics.impactAsync(
+								Haptics.ImpactFeedbackStyle.Light,
+							).catch(() => {});
+							setIsEditUsernameOpen(true);
+						}}
+						accessibilityLabel="Edit username"
+						style={{
+							backgroundColor: "rgba(255, 255, 255, 0.06)",
+						}}
+						className="flex-row items-center gap-1.5 rounded-full px-2.5 py-1 active:opacity-70"
+					>
+						<Text
+							className="max-w-[130px] text-[13px] font-medium text-primary/90"
+							numberOfLines={1}
+						>
+							{username}
+						</Text>
+						<Pencil size={11} color="rgba(255, 255, 255, 0.45)" />
+					</Pressable>
+				) : null}
+			</View>
+
 			<ScrollView
 				className="flex-1"
-				contentContainerClassName="gap-6 px-5 pb-10"
+				contentContainerClassName="gap-6 px-5 pb-10 pt-2"
 			>
-				{/* Header */}
-				<View className="flex-row items-center justify-between gap-3">
-					<Text className="text-3xl font-bold tracking-tight text-primary">
-						WatchTogether
-					</Text>
-					{username ? (
-						<Pressable
-							onPress={() => {
-								void regenerateUsername().catch((err) => {
-									Alert.alert(
-										"Could not update username",
-										err instanceof Error
-											? err.message
-											: "Unknown error",
-									);
-								});
-							}}
-							disabled={isRegenerating}
-							className="flex-row items-center gap-1.5 rounded-full border border-border bg-surface px-3 py-1.5 active:opacity-80"
-						>
-							<Text
-								className="max-w-[130px] text-xs font-medium text-primary"
-								numberOfLines={1}
-							>
-								{username}
-							</Text>
-							{isRegenerating ? (
-								<ActivityIndicator
-									size="small"
-									color={THEME.accent}
-								/>
-							) : (
-								<RefreshCw size={12} color={THEME.secondary} />
-							)}
-						</Pressable>
-					) : null}
-				</View>
 
 				{initializationError ? (
 					<Pressable
@@ -133,7 +126,12 @@ export default function HomeScreen() {
 				{/* Primary Room Actions */}
 				<View className="gap-3">
 					<Pressable
-						onPress={() => setIsCreateOpen(true)}
+						onPress={() => {
+							void Haptics.impactAsync(
+								Haptics.ImpactFeedbackStyle.Light,
+							).catch(() => {});
+							setIsCreateOpen(true);
+						}}
 						className="flex-row items-center justify-center gap-2 rounded-xl bg-accent px-5 py-3.5 active:opacity-80"
 					>
 						<Plus size={18} color="#090909" strokeWidth={2.4} />
@@ -142,7 +140,12 @@ export default function HomeScreen() {
 						</Text>
 					</Pressable>
 					<Pressable
-						onPress={() => setIsJoinOpen(true)}
+						onPress={() => {
+							void Haptics.impactAsync(
+								Haptics.ImpactFeedbackStyle.Light,
+							).catch(() => {});
+							setIsJoinOpen(true);
+						}}
 						className="flex-row items-center justify-center gap-2 rounded-xl border border-border bg-elevated px-5 py-3.5 active:opacity-80"
 					>
 						<Hash size={17} color={THEME.primary} />
@@ -167,12 +170,20 @@ export default function HomeScreen() {
 					</View>
 
 					{isLoading ? (
-						<SurfaceCard className="items-center py-8">
-							<ActivityIndicator color={THEME.accent} />
-							<Text className="mt-2 text-xs text-secondary">
-								Loading active rooms...
-							</Text>
-						</SurfaceCard>
+						<View className="gap-3">
+							{[0, 1, 2].map((idx) => (
+								<SurfaceCard
+									key={idx}
+									className="flex-row items-center justify-between gap-3"
+								>
+									<View className="flex-1 gap-2">
+										<Skeleton className="h-4 w-40" />
+										<Skeleton className="h-3 w-20" />
+									</View>
+									<Skeleton className="h-5 w-10 rounded-full" />
+								</SurfaceCard>
+							))}
+						</View>
 					) : error ? (
 						<SurfaceCard className="gap-2">
 							<Text className="text-sm font-medium text-[#F87171]">
@@ -254,6 +265,10 @@ export default function HomeScreen() {
 			<JoinRoomBottomSheet
 				visible={isJoinOpen}
 				onClose={() => setIsJoinOpen(false)}
+			/>
+			<EditUsernameBottomSheet
+				visible={isEditUsernameOpen}
+				onClose={() => setIsEditUsernameOpen(false)}
 			/>
 		</SafeAreaView>
 	);

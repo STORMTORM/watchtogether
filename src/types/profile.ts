@@ -17,6 +17,8 @@ export interface IdentityContextValue {
   isLoading: boolean;
   initializationError: string | null;
   isRegenerating: boolean;
+  isUpdatingUsername: boolean;
   regenerateUsername: () => Promise<void>;
+  updateUsername: (username: string) => Promise<void>;
   retryInitialization: () => Promise<void>;
 }

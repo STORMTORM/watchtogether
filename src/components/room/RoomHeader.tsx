@@ -1,6 +1,7 @@
 import { THEME } from "@/lib/theme";
 import type { Room } from "@/types/room";
 import * as Clipboard from "expo-clipboard";
+import * as Haptics from "expo-haptics";
 import { Lock, LogOut, Power, Share2 } from "lucide-react-native";
 import { useState } from "react";
 import { ActivityIndicator, Pressable, Share, Text, View } from "react-native";
@@ -36,6 +37,9 @@ export function RoomHeader({
 
   const handleCopyCode = async () => {
     await Clipboard.setStringAsync(room.room_code);
+    void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(
+      () => {}
+    );
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
   };
