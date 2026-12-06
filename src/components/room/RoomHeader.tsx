@@ -2,7 +2,15 @@ import { THEME } from "@/lib/theme";
 import type { Room } from "@/types/room";
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
-import { Check, Copy, Lock, LogOut, Power, Share2 } from "lucide-react-native";
+import {
+  Check,
+  ChevronLeft,
+  Copy,
+  Lock,
+  LogOut,
+  Power,
+  Share2,
+} from "lucide-react-native";
 import { useState } from "react";
 import { ActivityIndicator, Pressable, Share, Text, View } from "react-native";
 
@@ -17,6 +25,7 @@ interface RoomHeaderProps {
 	mediaCount: number;
 	memberCount: number;
 	onSelectSection: (section: RoomSection) => void;
+	onBack: () => void;
 	onLeave: () => void;
 	onEndRoom: () => void;
 }
@@ -30,6 +39,7 @@ export function RoomHeader({
 	mediaCount,
 	memberCount,
 	onSelectSection,
+	onBack,
 	onLeave,
 	onEndRoom,
 }: RoomHeaderProps) {
@@ -70,7 +80,15 @@ export function RoomHeader({
 			}}
 			className="bg-surface"
 		>
-			<View className="flex-row items-center justify-between gap-3 px-4 pb-2.5 pt-3">
+			<View className="flex-row items-center justify-between gap-2.5 px-3 pb-2.5 pt-3">
+				<Pressable
+					onPress={onBack}
+					accessibilityLabel="Back to Rooms"
+					className="h-8 w-8 items-center justify-center rounded-full active:opacity-65"
+				>
+					<ChevronLeft size={20} color={THEME.primary} />
+				</Pressable>
+
 				<View className="flex-1 gap-0.5">
 					<View className="flex-row items-center gap-1.5">
 						{!room.is_public ? (

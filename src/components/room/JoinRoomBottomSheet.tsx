@@ -95,7 +95,10 @@ export const JoinRoomBottomSheet = memo(function JoinRoomBottomSheet({
 
 		try {
 			setSubmitting(true);
-			const room = await joinRoomByCode({ roomCode });
+			const { room, is_new_member } = await joinRoomByCode({ roomCode });
+			await queryClient.invalidateQueries({
+				queryKey: queryKeys.joinedRooms,
+			});
 			await queryClient.fetchQuery({
 				queryKey: queryKeys.roomDetails(room.id),
 				queryFn: () => fetchRoomDetails(room.id),
@@ -104,7 +107,11 @@ export const JoinRoomBottomSheet = memo(function JoinRoomBottomSheet({
 			sheetRef.current?.dismiss();
 			onClose();
 			setTimeout(() => {
-				router.push(`/room/${room.id}`);
+				router.push(
+					is_new_member
+						? `/room/${room.id}?justJoined=1`
+						: `/room/${room.id}`,
+				);
 			}, 180);
 		} catch (err) {
 			setCodeError(

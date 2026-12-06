@@ -118,6 +118,7 @@ export const RoomVideoPlayer = forwardRef<
   );
   const hasSubscribedOnceRef = useRef(realtimeStatus === "SUBSCRIBED");
   const prevRealtimeStatusRef = useRef(realtimeStatus);
+  const lastLocalActionAtRef = useRef(0);
   const roomRef = useRef(room);
   useEffect(() => {
     roomRef.current = room;
@@ -308,6 +309,20 @@ export const RoomVideoPlayer = forwardRef<
     ref,
     () => ({
       applyRemoteCommand: (payload: PlaybackCommandPayload) => {
+        const sentMs = payload.sentAt ? Date.parse(payload.sentAt) : NaN;
+        if (payload.type === "sync_state") {
+          if (!localVideoUri || player.status !== "readyToPlay") {
+            return;
+          }
+          const lastLocalAt = lastLocalActionAtRef.current;
+          if (
+            Date.now() - lastLocalAt < 2500 ||
+            (!Number.isNaN(sentMs) && sentMs < lastLocalAt)
+          ) {
+            return;
+          }
+        }
+
         const actor = payload.senderName ?? "Someone";
         if (payload.type === "seek") {
           showToast({
@@ -321,19 +336,18 @@ export const RoomVideoPlayer = forwardRef<
           showToast({ type: "pause", actor });
         }
 
-        const sentMs = payload.sentAt ? Date.parse(payload.sentAt) : NaN;
         const transitSeconds =
           payload.playbackStatus === "playing" && !Number.isNaN(sentMs)
             ? Math.min(5, Math.max(0, (Date.now() - sentMs) / 1000))
             : 0;
-        const targetPosition = payload.position + transitSeconds;
+        const targetPosition = Math.max(0, payload.position + transitSeconds);
 
         const driftThreshold = payload.type === "sync_state" ? 1.5 : 1.2;
         if (
           payload.type === "seek" ||
           Math.abs((player.currentTime ?? 0) - targetPosition) > driftThreshold
         ) {
-          player.seekBy(targetPosition - (player.currentTime ?? 0));
+          player.currentTime = targetPosition;
         }
 
         if (payload.playbackStatus === "playing") {
@@ -346,7 +360,7 @@ export const RoomVideoPlayer = forwardRef<
         hasSeededRef.current = false;
       },
     }),
-    [player, showToast]
+    [localVideoUri, player, showToast]
   );
 
   // Auto-hide controls after 3s while playing
@@ -389,9 +403,13 @@ export const RoomVideoPlayer = forwardRef<
     void onRefreshRoom().then(() => {
       const latestRoom = roomRef.current;
       if (!latestRoom) return;
-      const targetPos = getLiveRoomPosition(latestRoom);
+      if (player.status !== "readyToPlay") {
+        hasSeededRef.current = false;
+        return;
+      }
+      const targetPos = Math.max(0, getLiveRoomPosition(latestRoom));
       if (Math.abs((player.currentTime ?? 0) - targetPos) > 1.2) {
-        player.seekBy(targetPos - (player.currentTime ?? 0));
+        player.currentTime = targetPos;
       }
       if (latestRoom.playback_status === "playing") {
         player.play();
@@ -469,8 +487,9 @@ export const RoomVideoPlayer = forwardRef<
   const commitSeek = useCallback(
     (nextPos: number) => {
       if (!localVideoUri) return;
+      lastLocalActionAtRef.current = Date.now();
       bumpControls();
-      player.seekBy(nextPos - (player.currentTime ?? 0));
+      player.currentTime = Math.max(0, nextPos);
       void onDispatchCommand(
         "seek",
         isPlaying ? "playing" : "paused",
@@ -482,6 +501,7 @@ export const RoomVideoPlayer = forwardRef<
 
   const handleTogglePlay = useCallback(() => {
     if (!localVideoUri) return;
+    lastLocalActionAtRef.current = Date.now();
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     bumpControls();
     const nextStatus: PlaybackStatus = isPlaying ? "paused" : "playing";

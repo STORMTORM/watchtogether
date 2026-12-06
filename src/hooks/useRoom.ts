@@ -19,13 +19,16 @@ export function useRoom(
   roomId: string | undefined,
   onPlaybackCommand?: (payload: PlaybackCommandPayload) => void,
   onRoomEnded?: () => void,
-  onBecameHost?: () => void
+  onBecameHost?: () => void,
+  justJoined?: boolean
 ) {
   const { guestId, username } = useIdentity();
   const [onlineGuestIds, setOnlineGuestIds] = useState<string[]>([]);
   const [presenceMembers, setPresenceMembers] = useState<PresenceState[]>([]);
   const [realtimeStatus, setRealtimeStatus] = useState<string>("DISCONNECTED");
   const [chatMessages, setChatMessages] = useState<RoomChatMessage[]>([]);
+  const justJoinedRef = useRef(Boolean(justJoined));
+  const recentlyLeftGuestIdsRef = useRef<Map<string, number>>(new Map());
 
   const commandCallbackRef = useRef(onPlaybackCommand);
   useEffect(() => {
@@ -113,6 +116,7 @@ export function useRoom(
         displayName: username,
         role: initialRole,
         onlineAt: new Date().toISOString(),
+        justJoined: justJoinedRef.current,
       },
       {
         onPlaybackCommand: (payload) => {
@@ -125,6 +129,21 @@ export function useRoom(
           if (payload.reason === "room_ended") {
             roomEndedCallbackRef.current?.();
             return;
+          }
+
+          if (payload.reason === "left") {
+            if (payload.actorGuestId) {
+              recentlyLeftGuestIdsRef.current.set(
+                payload.actorGuestId,
+                Date.now()
+              );
+            }
+            appendMessage({
+              id: `left-${Date.now()}`,
+              kind: "system",
+              text: `${payload.actorName ?? "Someone"} left the room`,
+              sentAt: new Date().toISOString(),
+            });
           }
 
           if (payload.reason === "host_changed") {
@@ -168,22 +187,29 @@ export function useRoom(
           appendMessage({
             id: `join-${member.guestId}-${Date.now()}`,
             kind: "system",
-            text: `${member.displayName} joined the room`,
+            text: member.justJoined
+              ? `${member.displayName} joined the room`
+              : `${member.displayName} came online`,
             sentAt: new Date().toISOString(),
           });
         },
         onPresenceLeave: (member) => {
           if (member.guestId === guestId) return;
+          const leftAt = recentlyLeftGuestIdsRef.current.get(member.guestId);
+          if (leftAt && Date.now() - leftAt < 5000) {
+            return;
+          }
           appendMessage({
             id: `leave-${member.guestId}-${Date.now()}`,
             kind: "system",
-            text: `${member.displayName} disconnected`,
+            text: `${member.displayName} went offline`,
             sentAt: new Date().toISOString(),
           });
         },
         onStatusChange: (status) => {
           setRealtimeStatus(status);
           if (status === "SUBSCRIBED") {
+            justJoinedRef.current = false;
             // Reconcile state on initial connect and any network reconnect
             void refetchRef.current();
           }
@@ -247,6 +273,7 @@ export function useRoom(
       if (sendRoomUpdatedRef.current) {
         await sendRoomUpdatedRef.current({
           reason,
+          actorGuestId: guestId ?? undefined,
           actorName: username ?? undefined,
           newHostGuestId: extra?.newHostGuestId ?? null,
           newHostName: extra?.newHostName ?? null,
@@ -256,7 +283,7 @@ export function useRoom(
         });
       }
     },
-    [username]
+    [guestId, username]
   );
 
   const identity =

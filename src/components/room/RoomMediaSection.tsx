@@ -21,6 +21,7 @@ interface RoomMediaSectionProps {
   media: RoomMediaItem[];
   downloads: LocalDownloadItem[];
   isHost: boolean;
+  canControlMedia: boolean;
   currentGuestId?: string;
   onOpenAddMedia: () => void;
   onPlayMedia: (item: RoomMediaItem) => void;
@@ -35,6 +36,7 @@ export function RoomMediaSection({
   media,
   downloads,
   isHost,
+  canControlMedia,
   currentGuestId,
   onOpenAddMedia,
   onPlayMedia,
@@ -166,7 +168,7 @@ export function RoomMediaSection({
                 </View>
 
                 <View className="flex-row items-center gap-2">
-                  {isHost ? (
+                  {canControlMedia ? (
                     <Pressable
                       onPress={() => {
                         void Haptics.impactAsync(

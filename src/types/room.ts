@@ -62,6 +62,11 @@ export interface JoinRoomInput {
   roomCode: string;
 }
 
+export interface JoinRoomResult {
+  room: Room;
+  is_new_member: boolean;
+}
+
 export type PlaybackCommandType = "play" | "pause" | "seek" | "sync_state";
 
 export interface PlaybackCommandPayload {
@@ -79,6 +84,7 @@ export interface PresenceState {
   displayName: string;
   role: ParticipantRole;
   onlineAt: string;
+  justJoined?: boolean;
 }
 
 export interface RoomChatMessage {
@@ -99,6 +105,7 @@ export interface RoomUpdatedPayload {
     | "left"
     | "host_changed"
     | "room_ended";
+  actorGuestId?: string;
   actorName?: string;
   newHostGuestId?: string | null;
   newHostName?: string | null;

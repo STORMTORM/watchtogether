@@ -3,6 +3,7 @@ import { isSupabaseConfigured, requireSupabase } from "@/lib/supabase";
 import type {
   CreateRoomInput,
   JoinRoomInput,
+  JoinRoomResult,
   LeaveRoomResult,
   PlaybackCommandPayload,
   PlaybackStatus,
@@ -29,7 +30,6 @@ export async function fetchPublicRooms(): Promise<Room[]> {
     .select("*, room_participants(count)")
     .eq("is_public", true)
     .neq("status", "ended")
-    .gt("expires_at", new Date().toISOString())
     .order("created_at", { ascending: false })
     .limit(20);
 
@@ -46,6 +46,22 @@ export async function fetchPublicRooms(): Promise<Room[]> {
       participant_count: room_participants?.[0]?.count ?? 0,
     };
   });
+}
+
+export async function fetchJoinedRooms(): Promise<Room[]> {
+  if (!isSupabaseConfigured) {
+    return [];
+  }
+
+  await initializeIdentity();
+  const client = requireSupabase();
+  const { data, error } = await client.rpc("get_joined_rooms");
+
+  if (error) {
+    throw new Error(error.message);
+  }
+
+  return Array.isArray(data) ? (data as Room[]) : [];
 }
 
 export async function createRoom(input: CreateRoomInput): Promise<Room> {
@@ -65,7 +81,9 @@ export async function createRoom(input: CreateRoomInput): Promise<Room> {
   return data as Room;
 }
 
-export async function joinRoomByCode(input: JoinRoomInput): Promise<Room> {
+export async function joinRoomByCode(
+  input: JoinRoomInput
+): Promise<JoinRoomResult> {
   await initializeIdentity();
   const client = requireSupabase();
   const normalizedCode = input.roomCode.trim().toUpperCase();
@@ -78,7 +96,17 @@ export async function joinRoomByCode(input: JoinRoomInput): Promise<Room> {
     throw new Error(error.message);
   }
 
-  return data as Room;
+  const parsed = data as Partial<JoinRoomResult> & Partial<Room>;
+  if (parsed && parsed.room) {
+    return {
+      room: parsed.room,
+      is_new_member: Boolean(parsed.is_new_member),
+    };
+  }
+  return {
+    room: data as Room,
+    is_new_member: false,
+  };
 }
 
 export async function fetchRoomDetails(roomId: string): Promise<RoomDetails> {

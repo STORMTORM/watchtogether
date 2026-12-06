@@ -99,9 +99,14 @@ export const CreateRoomBottomSheet = memo(function CreateRoomBottomSheet({
 				name: trimmed,
 				isPublic: !isPrivate,
 			});
-			await queryClient.invalidateQueries({
-				queryKey: queryKeys.publicRooms,
-			});
+			await Promise.all([
+				queryClient.invalidateQueries({
+					queryKey: queryKeys.publicRooms,
+				}),
+				queryClient.invalidateQueries({
+					queryKey: queryKeys.joinedRooms,
+				}),
+			]);
 			await queryClient.fetchQuery({
 				queryKey: queryKeys.roomDetails(room.id),
 				queryFn: () => fetchRoomDetails(room.id),

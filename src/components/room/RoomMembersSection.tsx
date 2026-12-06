@@ -1,6 +1,7 @@
 import { THEME } from "@/lib/theme";
 import type { RoomParticipant } from "@/types/room";
 import { Crown } from "lucide-react-native";
+import { useMemo } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -21,9 +22,18 @@ export function RoomMembersSection({
 }: RoomMembersSectionProps) {
   const { bottom } = useSafeAreaInsets();
 
-  const visibleMembers = participants.filter(
-    (p) => onlineGuestIds.includes(p.guest_id) || p.guest_id === currentGuestId
-  );
+  const sortedMembers = useMemo(() => {
+    return [...participants].sort((a, b) => {
+      const aOnline =
+        onlineGuestIds.includes(a.guest_id) || a.guest_id === currentGuestId;
+      const bOnline =
+        onlineGuestIds.includes(b.guest_id) || b.guest_id === currentGuestId;
+      if (aOnline !== bOnline) return aOnline ? -1 : 1;
+      if (a.role === "host" && b.role !== "host") return -1;
+      if (b.role === "host" && a.role !== "host") return 1;
+      return a.display_name.localeCompare(b.display_name);
+    });
+  }, [currentGuestId, onlineGuestIds, participants]);
 
   return (
     <ScrollView
@@ -38,7 +48,7 @@ export function RoomMembersSection({
         }}
         className="overflow-hidden rounded-2xl bg-surface"
       >
-        {visibleMembers.map((p, index) => {
+        {sortedMembers.map((p, index) => {
           const isParticipantHost = p.role === "host";
           const isSelf = p.guest_id === currentGuestId;
           const isOnline =
@@ -61,7 +71,9 @@ export function RoomMembersSection({
                     }
                   : undefined
               }
-              className="flex-row items-center justify-between gap-3 px-4 py-3 active:opacity-75"
+              className={`flex-row items-center justify-between gap-3 px-4 py-3 active:opacity-75 ${
+                isOnline ? "" : "opacity-50"
+              }`}
             >
               <View className="flex-1 flex-row items-center gap-3">
                 <View className="relative h-7 w-7 items-center justify-center rounded-full bg-white/[0.08]">
@@ -85,6 +97,8 @@ export function RoomMembersSection({
                   </Text>
                   {isSelf ? (
                     <Text className="text-xs text-secondary">(You)</Text>
+                  ) : !isOnline ? (
+                    <Text className="text-xs text-secondary">· Offline</Text>
                   ) : null}
                 </View>
               </View>
@@ -102,7 +116,7 @@ export function RoomMembersSection({
         })}
       </View>
 
-      {isHost && visibleMembers.length > 1 ? (
+      {isHost && sortedMembers.length > 1 ? (
         <Text className="px-1 text-center text-[11px] text-secondary/75">
           Tap a member to transfer host
         </Text>

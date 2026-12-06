@@ -39,7 +39,10 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 
 export default function RoomScreen() {
-  const { id } = useLocalSearchParams<{ id: string }>();
+  const { id, justJoined } = useLocalSearchParams<{
+    id: string;
+    justJoined?: string;
+  }>();
   const queryClient = useQueryClient();
   const playerHandleRef = useRef<RoomVideoPlayerHandle>(null);
   const hasHandledEndRef = useRef(false);
@@ -58,7 +61,10 @@ export default function RoomScreen() {
       void queryClient.cancelQueries({ queryKey: queryKeys.roomDetails(id) });
       queryClient.removeQueries({ queryKey: queryKeys.roomDetails(id) });
     }
-    void queryClient.invalidateQueries({ queryKey: queryKeys.publicRooms });
+    void Promise.all([
+      queryClient.invalidateQueries({ queryKey: queryKeys.publicRooms }),
+      queryClient.invalidateQueries({ queryKey: queryKeys.joinedRooms }),
+    ]);
     if (router.canGoBack()) {
       router.back();
     } else {
@@ -96,7 +102,20 @@ export default function RoomScreen() {
     sendPlaybackCommand,
     sendChatMessage,
     sendRoomUpdated,
-  } = useRoom(id, handleIncomingCommand, handleRoomEnded, handleBecameHost);
+  } = useRoom(
+    id,
+    handleIncomingCommand,
+    handleRoomEnded,
+    handleBecameHost,
+    justJoined === "1"
+  );
+
+  const isHostOnline = Boolean(
+    room?.host_guest_id &&
+      (room.host_guest_id === identity?.guestId ||
+        onlineGuestIds.includes(room.host_guest_id))
+  );
+  const canControlMedia = isHost || !isHostOnline;
 
   const activeMedia = useMemo(() => {
     if (!room) return null;
@@ -140,22 +159,26 @@ export default function RoomScreen() {
       nextPosition: number
     ) => {
       if (!room) return;
-      if (identity) {
-        await sendPlaybackCommand({
-          type,
-          playbackStatus: nextStatus,
-          position: nextPosition,
-          sentAt: new Date().toISOString(),
-          senderGuestId: identity.guestId,
-          senderName: identity.displayName,
-        }).catch(() => {});
-      }
-      if (type !== "sync_state") {
-        await updateRoomState(room.id, {
-          playbackStatus: nextStatus,
-          playbackPosition: nextPosition,
-        }).catch(() => {});
-      }
+      const broadcastPromise = identity
+        ? sendPlaybackCommand({
+            type,
+            playbackStatus: nextStatus,
+            position: nextPosition,
+            sentAt: new Date().toISOString(),
+            senderGuestId: identity.guestId,
+            senderName: identity.displayName,
+          }).catch(() => {})
+        : Promise.resolve();
+
+      const dbPromise =
+        type !== "sync_state"
+          ? updateRoomState(room.id, {
+              playbackStatus: nextStatus,
+              playbackPosition: nextPosition,
+            }).catch(() => {})
+          : Promise.resolve();
+
+      await Promise.all([broadcastPromise, dbPromise]);
     },
     [identity, room, sendPlaybackCommand]
   );
@@ -168,20 +191,9 @@ export default function RoomScreen() {
   );
 
   const handlePlayMedia = async (item: RoomMediaItem) => {
-    if (!room || !isHost) return;
+    if (!room || !canControlMedia) return;
     try {
       playerHandleRef.current?.resetForNewMedia();
-      if (identity) {
-        await sendPlaybackCommand({
-          type: "play",
-          playbackStatus: "playing",
-          position: 0,
-          mediaTitle: item.title,
-          sentAt: new Date().toISOString(),
-          senderGuestId: identity.guestId,
-          senderName: identity.displayName,
-        }).catch(() => {});
-      }
       await updateRoomState(room.id, {
         status: "playing",
         selectedMediaId: item.id,
@@ -276,7 +288,15 @@ export default function RoomScreen() {
     );
   };
 
-  const handleLeave = async () => {
+  const handleBack = () => {
+    if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.replace("/(tabs)");
+    }
+  };
+
+  const performLeave = async () => {
     if (isLeaving) return;
     setIsLeaving(true);
     try {
@@ -298,7 +318,10 @@ export default function RoomScreen() {
           // Best-effort leave if offline
         }
         queryClient.removeQueries({ queryKey: queryKeys.roomDetails(room.id) });
-        await queryClient.invalidateQueries({ queryKey: queryKeys.publicRooms });
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: queryKeys.publicRooms }),
+          queryClient.invalidateQueries({ queryKey: queryKeys.joinedRooms }),
+        ]);
       }
       if (router.canGoBack()) {
         router.back();
@@ -308,6 +331,24 @@ export default function RoomScreen() {
     } finally {
       setIsLeaving(false);
     }
+  };
+
+  const handleLeave = () => {
+    if (isLeaving) return;
+    Alert.alert(
+      "Leave Room",
+      "You will be removed from this room and will need the code to rejoin.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Leave",
+          style: "destructive",
+          onPress: () => {
+            void performLeave();
+          },
+        },
+      ]
+    );
   };
 
   const handleEndRoom = () => {
@@ -332,9 +373,14 @@ export default function RoomScreen() {
                 queryClient.removeQueries({
                   queryKey: queryKeys.roomDetails(room.id),
                 });
-                await queryClient.invalidateQueries({
-                  queryKey: queryKeys.publicRooms,
-                });
+                await Promise.all([
+                  queryClient.invalidateQueries({
+                    queryKey: queryKeys.publicRooms,
+                  }),
+                  queryClient.invalidateQueries({
+                    queryKey: queryKeys.joinedRooms,
+                  }),
+                ]);
                 if (router.canGoBack()) {
                   router.back();
                 } else {
@@ -443,9 +489,8 @@ export default function RoomScreen() {
           mediaCount={roomMedia.length}
           memberCount={participants.length}
           onSelectSection={handleSelectSection}
-          onLeave={() => {
-            void handleLeave();
-          }}
+          onBack={handleBack}
+          onLeave={handleLeave}
           onEndRoom={handleEndRoom}
         />
 
@@ -461,6 +506,7 @@ export default function RoomScreen() {
             media={roomMedia}
             downloads={downloads}
             isHost={isHost}
+            canControlMedia={canControlMedia}
             currentGuestId={identity?.guestId}
             onOpenAddMedia={() => setIsAddMediaOpen(true)}
             onPlayMedia={(item) => {
