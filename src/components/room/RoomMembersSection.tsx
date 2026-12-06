@@ -29,39 +29,84 @@ export function RoomMembersSection({
     <ScrollView
       className="flex-1"
       contentContainerStyle={{ paddingBottom: Math.max(bottom, 20) }}
-      contentContainerClassName="gap-2.5 px-4 py-4"
+      contentContainerClassName="gap-3 px-4 py-4"
     >
-      {visibleMembers.map((p) => {
-        const isParticipantHost = p.role === "host";
-        const isSelf = p.guest_id === currentGuestId;
-        const canTransfer = isHost && !isParticipantHost && !isSelf;
+      <View
+        style={{
+          borderColor: "rgba(255, 255, 255, 0.08)",
+          borderWidth: 0.5,
+        }}
+        className="overflow-hidden rounded-2xl bg-surface"
+      >
+        {visibleMembers.map((p, index) => {
+          const isParticipantHost = p.role === "host";
+          const isSelf = p.guest_id === currentGuestId;
+          const isOnline =
+            onlineGuestIds.includes(p.guest_id) || isSelf;
+          const canTransfer = isHost && !isParticipantHost && !isSelf;
+          const initial = (p.display_name.trim()[0] ?? "?").toUpperCase();
 
-        return (
-          <Pressable
-            key={p.id}
-            onPress={() => {
-              if (canTransfer) onTransferHost(p);
-            }}
-            disabled={!canTransfer}
-            className="flex-row items-center rounded-2xl border border-border bg-surface px-4 py-3.5 active:opacity-85"
-          >
-            <View className="flex-1 flex-row items-center gap-2">
+          return (
+            <Pressable
+              key={p.id}
+              onPress={() => {
+                if (canTransfer) onTransferHost(p);
+              }}
+              disabled={!canTransfer}
+              style={
+                index > 0
+                  ? {
+                      borderTopColor: "rgba(255, 255, 255, 0.06)",
+                      borderTopWidth: 0.5,
+                    }
+                  : undefined
+              }
+              className="flex-row items-center justify-between gap-3 px-4 py-3 active:opacity-75"
+            >
+              <View className="flex-1 flex-row items-center gap-3">
+                <View className="relative h-7 w-7 items-center justify-center rounded-full bg-white/[0.08]">
+                  <Text className="text-xs font-semibold text-primary">
+                    {initial}
+                  </Text>
+                  {isOnline ? (
+                    <View
+                      style={{ borderColor: THEME.surface, borderWidth: 1.5 }}
+                      className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full bg-[#34D399]"
+                    />
+                  ) : null}
+                </View>
+
+                <View className="flex-1 flex-row items-center gap-1.5">
+                  <Text
+                    className="text-sm font-medium text-primary"
+                    numberOfLines={1}
+                  >
+                    {p.display_name}
+                  </Text>
+                  {isSelf ? (
+                    <Text className="text-xs text-secondary">(You)</Text>
+                  ) : null}
+                </View>
+              </View>
+
               {isParticipantHost ? (
-                <Crown size={14} color={THEME.accent} />
+                <View className="flex-row items-center gap-1 rounded-full bg-white/[0.07] px-2 py-0.5">
+                  <Crown size={10} color={THEME.primary} />
+                  <Text className="text-[11px] font-medium text-primary/90">
+                    Host
+                  </Text>
+                </View>
               ) : null}
-              <Text
-                className="text-sm font-semibold text-primary"
-                numberOfLines={1}
-              >
-                {p.display_name}
-              </Text>
-              {isSelf ? (
-                <Text className="text-xs text-secondary">(You)</Text>
-              ) : null}
-            </View>
-          </Pressable>
-        );
-      })}
+            </Pressable>
+          );
+        })}
+      </View>
+
+      {isHost && visibleMembers.length > 1 ? (
+        <Text className="px-1 text-center text-[11px] text-secondary/75">
+          Tap a member to transfer host
+        </Text>
+      ) : null}
     </ScrollView>
   );
 }
