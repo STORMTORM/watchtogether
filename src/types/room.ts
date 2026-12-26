@@ -29,6 +29,7 @@ export interface RoomParticipant {
   is_ready: boolean;
   joined_at: string;
   last_seen_at: string;
+  last_read_at?: string | null;
 }
 
 export interface RoomMediaItem {
@@ -45,6 +46,7 @@ export interface RoomDetails {
   room: Room;
   participants: RoomParticipant[];
   media: RoomMediaItem[];
+  messages?: RoomChatMessage[];
 }
 
 export interface GuestIdentity {
@@ -89,11 +91,25 @@ export interface PresenceState {
 
 export interface RoomChatMessage {
   id: string;
+  /** Stable local React key used to prevent flicker when reconciling optimistic sends. */
+  clientKey?: string;
   kind: "chat" | "system";
   senderGuestId?: string;
   senderName?: string;
   text: string;
   sentAt: string;
+}
+
+export interface ReadReceiptPayload {
+  guestId: string;
+  displayName: string;
+  lastReadAt: string;
+}
+
+export interface TypingPayload {
+  guestId: string;
+  displayName: string;
+  isTyping: boolean;
 }
 
 export interface RoomUpdatedPayload {

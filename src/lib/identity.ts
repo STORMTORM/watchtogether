@@ -120,8 +120,8 @@ export async function updateProfileUsername(
   rawUsername: string
 ): Promise<Profile> {
   const candidate = rawUsername.trim();
-  if (candidate.length < 2) {
-    throw new Error("Username must be at least 2 characters.");
+  if (candidate.length < 3) {
+    throw new Error("Username must be at least 3 characters.");
   }
   if (candidate.length > 24) {
     throw new Error("Username must be 24 characters or fewer.");

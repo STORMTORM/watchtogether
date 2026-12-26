@@ -67,11 +67,11 @@ export const EditUsernameBottomSheet = memo(function EditUsernameBottomSheet({
 
   const trimmed = draft.trim();
   const canSave =
-    trimmed.length >= 2 && trimmed !== (username ?? "") && !submitting;
+    trimmed.length >= 3 && trimmed !== (username ?? "") && !submitting;
 
   const handleSave = async () => {
-    if (trimmed.length < 2) {
-      setErrorText("Username must be at least 2 characters.");
+    if (trimmed.length < 3) {
+      setErrorText("Username must be at least 3 characters.");
       return;
     }
     if (trimmed.length > 24) {

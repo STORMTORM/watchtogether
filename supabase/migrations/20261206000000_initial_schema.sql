@@ -14,7 +14,7 @@ create table if not exists public.profiles (
   created_at timestamptz not null default now(),
   last_seen_at timestamptz not null default now(),
 
-  constraint profiles_username_length_chk check (char_length(trim(username)) between 2 and 32)
+  constraint profiles_username_length_chk check (char_length(trim(username)) between 3 and 32)
 );
 
 create index if not exists profiles_last_seen_at_idx

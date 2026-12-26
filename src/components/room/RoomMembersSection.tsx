@@ -1,6 +1,6 @@
 import { THEME } from "@/lib/theme";
 import type { RoomParticipant } from "@/types/room";
-import { Crown } from "lucide-react-native";
+import { Crown, Power } from "lucide-react-native";
 import { useMemo } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -11,6 +11,7 @@ interface RoomMembersSectionProps {
   currentGuestId?: string;
   isHost: boolean;
   onTransferHost: (member: RoomParticipant) => void;
+  onEndRoom: () => void;
 }
 
 export function RoomMembersSection({
@@ -19,6 +20,7 @@ export function RoomMembersSection({
   currentGuestId,
   isHost,
   onTransferHost,
+  onEndRoom,
 }: RoomMembersSectionProps) {
   const { bottom } = useSafeAreaInsets();
 
@@ -120,6 +122,22 @@ export function RoomMembersSection({
         <Text className="px-1 text-center text-[11px] text-secondary/75">
           Tap a member to transfer host
         </Text>
+      ) : null}
+
+      {isHost ? (
+        <Pressable
+          onPress={onEndRoom}
+          accessibilityLabel="End Room"
+          style={{
+            backgroundColor: "rgba(248, 113, 113, 0.1)",
+            borderColor: "rgba(248, 113, 113, 0.22)",
+            borderWidth: 0.5,
+          }}
+          className="mt-1 flex-row items-center justify-center gap-2 rounded-2xl px-4 py-3 active:opacity-75"
+        >
+          <Power size={15} color="#F87171" />
+          <Text className="text-sm font-semibold text-[#F87171]">End Room</Text>
+        </Pressable>
       ) : null}
     </ScrollView>
   );

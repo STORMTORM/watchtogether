@@ -3,16 +3,20 @@ import { useIdentity } from "@/hooks/useIdentity";
 import { isSupabaseConfigured } from "@/lib/supabase";
 import {
   fetchRoomDetails,
+  markRoomChatRead,
+  sendRoomMessage as persistRoomMessage,
   subscribeToRoomRealtime,
 } from "@/services/roomService";
 import type {
   PlaybackCommandPayload,
   PresenceState,
+  ReadReceiptPayload,
   RoomChatMessage,
   RoomUpdatedPayload,
+  TypingPayload,
 } from "@/types/room";
 import { useQuery } from "@tanstack/react-query";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppState, type AppStateStatus } from "react-native";
 
 export function useRoom(
@@ -26,9 +30,22 @@ export function useRoom(
   const [onlineGuestIds, setOnlineGuestIds] = useState<string[]>([]);
   const [presenceMembers, setPresenceMembers] = useState<PresenceState[]>([]);
   const [realtimeStatus, setRealtimeStatus] = useState<string>("DISCONNECTED");
-  const [chatMessages, setChatMessages] = useState<RoomChatMessage[]>([]);
+  const [liveMessages, setLiveMessages] = useState<RoomChatMessage[]>([]);
+  const [liveReceipts, setLiveReceipts] = useState<
+    Record<string, { displayName: string; lastReadAt: string }>
+  >({});
+  const [typingUsersMap, setTypingUsersMap] = useState<Record<string, string>>(
+    {}
+  );
   const justJoinedRef = useRef(Boolean(justJoined));
   const recentlyLeftGuestIdsRef = useRef<Map<string, number>>(new Map());
+  const typingTimeoutsRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(
+    new Map()
+  );
+  const lastMarkedReadAtRef = useRef<number>(0);
+  const lastReadPersistAtRef = useRef<number>(0);
+  const lastTypingSentAtRef = useRef<number>(0);
+  const wasTypingRef = useRef<boolean>(false);
 
   const commandCallbackRef = useRef(onPlaybackCommand);
   useEffect(() => {
@@ -50,6 +67,12 @@ export function useRoom(
   >(null);
   const sendChatRef = useRef<
     ((message: RoomChatMessage) => Promise<void>) | null
+  >(null);
+  const sendReadReceiptRef = useRef<
+    ((payload: ReadReceiptPayload) => Promise<void>) | null
+  >(null);
+  const sendTypingRef = useRef<
+    ((payload: TypingPayload) => Promise<void>) | null
   >(null);
   const sendRoomUpdatedRef = useRef<
     ((payload: RoomUpdatedPayload) => Promise<void>) | null
@@ -77,7 +100,92 @@ export function useRoom(
     room && guestId && room.host_guest_id === guestId ? "host" : "participant";
 
   const appendMessage = useCallback((msg: RoomChatMessage) => {
-    setChatMessages((prev) => [...prev.slice(-149), msg]);
+    setLiveMessages((prev) => {
+      if (prev.some((existing) => existing.id === msg.id)) {
+        return prev;
+      }
+      return [...prev.slice(-149), msg];
+    });
+  }, []);
+
+  const serverMessages = query.data?.messages;
+  const chatMessages = useMemo(() => {
+    if (!serverMessages || serverMessages.length === 0) {
+      return liveMessages;
+    }
+    const seen = new Set<string>();
+    const merged: RoomChatMessage[] = [];
+    for (const msg of liveMessages) {
+      if (!seen.has(msg.id)) {
+        seen.add(msg.id);
+        merged.push(msg);
+      }
+    }
+    for (const msg of serverMessages) {
+      if (!seen.has(msg.id)) {
+        seen.add(msg.id);
+        merged.push(msg);
+      }
+    }
+    merged.sort((a, b) => Date.parse(a.sentAt) - Date.parse(b.sentAt));
+    return merged.slice(-150);
+  }, [serverMessages, liveMessages]);
+
+  const serverParticipants = query.data?.participants;
+  const readReceipts = useMemo(() => {
+    const merged: Record<string, { displayName: string; lastReadAt: string }> =
+      {};
+    for (const p of serverParticipants ?? []) {
+      if (p.last_read_at) {
+        merged[p.guest_id] = {
+          displayName: p.display_name,
+          lastReadAt: p.last_read_at,
+        };
+      }
+    }
+    for (const [id, receipt] of Object.entries(liveReceipts)) {
+      const existing = merged[id];
+      if (
+        !existing ||
+        Date.parse(receipt.lastReadAt) >= Date.parse(existing.lastReadAt)
+      ) {
+        merged[id] = receipt;
+      }
+    }
+    return merged;
+  }, [serverParticipants, liveReceipts]);
+
+  const typingUsers = useMemo(
+    () =>
+      Object.entries(typingUsersMap).map(([id, displayName]) => ({
+        guestId: id,
+        displayName,
+      })),
+    [typingUsersMap]
+  );
+
+  const clearTypingUser = useCallback((id: string) => {
+    const existingTimer = typingTimeoutsRef.current.get(id);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      typingTimeoutsRef.current.delete(id);
+    }
+    setTypingUsersMap((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    const timers = typingTimeoutsRef.current;
+    return () => {
+      for (const timer of timers.values()) {
+        clearTimeout(timer);
+      }
+      timers.clear();
+    };
   }, []);
 
   // Reconcile room state if DB already reports status = 'ended' (e.g. after reconnect)
@@ -124,6 +232,48 @@ export function useRoom(
         },
         onChatMessage: (message) => {
           appendMessage(message);
+          if (message.senderGuestId) {
+            clearTypingUser(message.senderGuestId);
+          }
+        },
+        onReadReceipt: (payload) => {
+          if (!payload?.guestId || !payload?.lastReadAt) return;
+          setLiveReceipts((prev) => {
+            const existing = prev[payload.guestId];
+            if (
+              existing &&
+              Date.parse(existing.lastReadAt) >= Date.parse(payload.lastReadAt)
+            ) {
+              return prev;
+            }
+            return {
+              ...prev,
+              [payload.guestId]: {
+                displayName: payload.displayName,
+                lastReadAt: payload.lastReadAt,
+              },
+            };
+          });
+        },
+        onTyping: (payload) => {
+          if (!payload?.guestId || payload.guestId === guestId) return;
+          if (!payload.isTyping) {
+            clearTypingUser(payload.guestId);
+            return;
+          }
+          const existingTimer = typingTimeoutsRef.current.get(payload.guestId);
+          if (existingTimer) {
+            clearTimeout(existingTimer);
+          }
+          setTypingUsersMap((prev) =>
+            prev[payload.guestId] === payload.displayName
+              ? prev
+              : { ...prev, [payload.guestId]: payload.displayName }
+          );
+          const timer = setTimeout(() => {
+            clearTypingUser(payload.guestId);
+          }, 3500);
+          typingTimeoutsRef.current.set(payload.guestId, timer);
         },
         onRoomUpdated: (payload) => {
           if (payload.reason === "room_ended") {
@@ -195,6 +345,7 @@ export function useRoom(
         },
         onPresenceLeave: (member) => {
           if (member.guestId === guestId) return;
+          clearTypingUser(member.guestId);
           const leftAt = recentlyLeftGuestIdsRef.current.get(member.guestId);
           if (leftAt && Date.now() - leftAt < 5000) {
             return;
@@ -219,15 +370,27 @@ export function useRoom(
 
     sendCommandRef.current = sub.sendPlaybackCommand;
     sendChatRef.current = sub.sendChatMessage;
+    sendReadReceiptRef.current = sub.sendReadReceipt;
+    sendTypingRef.current = sub.sendTyping;
     sendRoomUpdatedRef.current = sub.sendRoomUpdated;
 
     return () => {
       sendCommandRef.current = null;
       sendChatRef.current = null;
+      sendReadReceiptRef.current = null;
+      sendTypingRef.current = null;
       sendRoomUpdatedRef.current = null;
       sub.unsubscribe().catch(() => {});
     };
-  }, [roomId, guestId, username, isRoomLoaded, initialRole, appendMessage]);
+  }, [
+    roomId,
+    guestId,
+    username,
+    isRoomLoaded,
+    initialRole,
+    appendMessage,
+    clearTypingUser,
+  ]);
 
   const sendPlaybackCommand = useCallback(
     async (payload: PlaybackCommandPayload) => {
@@ -241,10 +404,11 @@ export function useRoom(
   const sendChatMessage = useCallback(
     async (text: string) => {
       const trimmed = text.trim();
-      if (!trimmed || !guestId || !username) return;
+      if (!trimmed || !guestId || !username || !roomId) return;
 
-      const msg: RoomChatMessage = {
-        id: `msg-${guestId}-${Date.now()}`,
+      const tempId = `temp-${guestId}-${Date.now()}`;
+      const optimisticMsg: RoomChatMessage = {
+        id: tempId,
         kind: "chat",
         senderGuestId: guestId,
         senderName: username,
@@ -252,12 +416,83 @@ export function useRoom(
         sentAt: new Date().toISOString(),
       };
 
-      appendMessage(msg);
-      if (sendChatRef.current) {
-        await sendChatRef.current(msg);
+      appendMessage(optimisticMsg);
+
+      try {
+        const persisted = await persistRoomMessage(roomId, trimmed);
+        setLiveMessages((prev) => {
+          const withoutTemp = prev.filter((m) => m.id !== tempId);
+          if (withoutTemp.some((m) => m.id === persisted.id)) {
+            return withoutTemp;
+          }
+          return [
+            ...withoutTemp.slice(-149),
+            { ...persisted, clientKey: tempId },
+          ];
+        });
+        if (sendChatRef.current) {
+          await sendChatRef.current(persisted);
+        }
+      } catch {
+        // Fallback to live broadcast if persisting fails (e.g. offline or pending migration)
+        if (sendChatRef.current) {
+          await sendChatRef.current(optimisticMsg).catch(() => {});
+        }
       }
     },
-    [guestId, username, appendMessage]
+    [roomId, guestId, username, appendMessage]
+  );
+
+  const markChatRead = useCallback(
+    (readAtIso?: string) => {
+      if (!roomId || !guestId || !username) return;
+      const targetIso = readAtIso ?? new Date().toISOString();
+      const targetMs = Date.parse(targetIso);
+      if (Number.isNaN(targetMs) || targetMs <= lastMarkedReadAtRef.current) {
+        return;
+      }
+      lastMarkedReadAtRef.current = targetMs;
+
+      void sendReadReceiptRef.current
+        ?.({
+          guestId,
+          displayName: username,
+          lastReadAt: targetIso,
+        })
+        .catch(() => {});
+
+      const now = Date.now();
+      if (now - lastReadPersistAtRef.current >= 1200) {
+        lastReadPersistAtRef.current = now;
+        void markRoomChatRead(roomId, targetIso).catch(() => {});
+      }
+    },
+    [roomId, guestId, username]
+  );
+
+  const notifyTyping = useCallback(
+    (isTyping: boolean) => {
+      if (!guestId || !username) return;
+      const now = Date.now();
+      if (isTyping) {
+        if (wasTypingRef.current && now - lastTypingSentAtRef.current < 2000) {
+          return;
+        }
+        wasTypingRef.current = true;
+        lastTypingSentAtRef.current = now;
+      } else {
+        if (!wasTypingRef.current) return;
+        wasTypingRef.current = false;
+      }
+      void sendTypingRef.current
+        ?.({
+          guestId,
+          displayName: username,
+          isTyping,
+        })
+        .catch(() => {});
+    },
+    [guestId, username]
   );
 
   const sendRoomUpdated = useCallback(
@@ -300,11 +535,15 @@ export function useRoom(
     presenceMembers,
     realtimeStatus,
     chatMessages,
+    readReceipts,
+    typingUsers,
     isLoading: query.isLoading,
     error: query.error,
     refetch: query.refetch,
     sendPlaybackCommand,
     sendChatMessage,
+    markChatRead,
+    notifyTyping,
     sendRoomUpdated,
   };
 }

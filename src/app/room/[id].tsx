@@ -14,7 +14,6 @@ import { useRoom } from "@/hooks/useRoom";
 import {
   addRoomMedia,
   endRoom,
-  leaveRoom,
   removeRoomMedia,
   transferRoomHost,
   updateRoomState,
@@ -28,10 +27,12 @@ import type {
 } from "@/types/room";
 import { useQueryClient } from "@tanstack/react-query";
 import { router, useLocalSearchParams } from "expo-router";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
+  Keyboard,
   KeyboardAvoidingView,
+  Platform,
   Pressable,
   Text,
   View,
@@ -51,8 +52,27 @@ export default function RoomScreen() {
     useDownloads();
   const [activeSection, setActiveSection] = useState<RoomSection>("chat");
   const [isAddMediaOpen, setIsAddMediaOpen] = useState(false);
-  const [isLeaving, setIsLeaving] = useState(false);
   const [readChatCount, setReadChatCount] = useState(0);
+  const [isKeyboardVisible, setIsKeyboardVisible] = useState(false);
+
+  useEffect(() => {
+    const showEvent =
+      Platform.OS === "ios" ? "keyboardWillShow" : "keyboardDidShow";
+    const hideEvent =
+      Platform.OS === "ios" ? "keyboardWillHide" : "keyboardDidHide";
+
+    const showSub = Keyboard.addListener(showEvent, () => {
+      setIsKeyboardVisible(true);
+    });
+    const hideSub = Keyboard.addListener(hideEvent, () => {
+      setIsKeyboardVisible(false);
+    });
+
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, []);
 
   const handleRoomEnded = useCallback(() => {
     if (hasHandledEndRef.current) return;
@@ -96,11 +116,15 @@ export default function RoomScreen() {
     onlineGuestIds,
     realtimeStatus,
     chatMessages,
+    readReceipts,
+    typingUsers,
     isLoading,
     error,
     refetch,
     sendPlaybackCommand,
     sendChatMessage,
+    markChatRead,
+    notifyTyping,
     sendRoomUpdated,
   } = useRoom(
     id,
@@ -296,61 +320,6 @@ export default function RoomScreen() {
     }
   };
 
-  const performLeave = async () => {
-    if (isLeaving) return;
-    setIsLeaving(true);
-    try {
-      if (room) {
-        await queryClient.cancelQueries({
-          queryKey: queryKeys.roomDetails(room.id),
-        });
-        try {
-          const result = await leaveRoom(room.id);
-          if (result.host_migrated) {
-            await sendRoomUpdated("host_changed", {
-              newHostGuestId: result.new_host_guest_id,
-              newHostName: result.new_host_username,
-            }).catch(() => {});
-          } else {
-            await sendRoomUpdated("left").catch(() => {});
-          }
-        } catch {
-          // Best-effort leave if offline
-        }
-        queryClient.removeQueries({ queryKey: queryKeys.roomDetails(room.id) });
-        await Promise.all([
-          queryClient.invalidateQueries({ queryKey: queryKeys.publicRooms }),
-          queryClient.invalidateQueries({ queryKey: queryKeys.joinedRooms }),
-        ]);
-      }
-      if (router.canGoBack()) {
-        router.back();
-      } else {
-        router.replace("/(tabs)");
-      }
-    } finally {
-      setIsLeaving(false);
-    }
-  };
-
-  const handleLeave = () => {
-    if (isLeaving) return;
-    Alert.alert(
-      "Leave Room",
-      "You will be removed from this room and will need the code to rejoin.",
-      [
-        { text: "Cancel", style: "cancel" },
-        {
-          text: "Leave",
-          style: "destructive",
-          onPress: () => {
-            void performLeave();
-          },
-        },
-      ]
-    );
-  };
-
   const handleEndRoom = () => {
     if (!room || !isHost) return;
     Alert.alert(
@@ -482,23 +451,24 @@ export default function RoomScreen() {
 
         <RoomHeader
           room={room}
-          isHost={isHost}
-          isLeaving={isLeaving}
           activeSection={activeSection}
           unreadChatCount={unreadChatCount}
           mediaCount={roomMedia.length}
           memberCount={participants.length}
           onSelectSection={handleSelectSection}
           onBack={handleBack}
-          onLeave={handleLeave}
-          onEndRoom={handleEndRoom}
         />
 
         {activeSection === "chat" ? (
           <RoomChatSection
             messages={chatMessages}
             currentGuestId={identity?.guestId}
+            isKeyboardVisible={isKeyboardVisible}
+            readReceipts={readReceipts}
+            typingUsers={typingUsers}
             onSendMessage={handleSendChat}
+            onMarkRead={markChatRead}
+            onTyping={notifyTyping}
           />
         ) : activeSection === "media" ? (
           <RoomMediaSection
@@ -530,6 +500,7 @@ export default function RoomScreen() {
             currentGuestId={identity?.guestId}
             isHost={isHost}
             onTransferHost={handleTransferHost}
+            onEndRoom={handleEndRoom}
           />
         )}
       </KeyboardAvoidingView>

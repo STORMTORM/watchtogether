@@ -8,6 +8,7 @@ import type {
   PlaybackCommandPayload,
   PlaybackStatus,
   PresenceState,
+  ReadReceiptPayload,
   Room,
   RoomChatMessage,
   RoomDetails,
@@ -15,6 +16,7 @@ import type {
   RoomParticipant,
   RoomStatus,
   RoomUpdatedPayload,
+  TypingPayload,
 } from "@/types/room";
 import type { RealtimeChannel } from "@supabase/supabase-js";
 
@@ -246,6 +248,42 @@ export async function leaveRoom(roomId: string): Promise<LeaveRoomResult> {
   return data as LeaveRoomResult;
 }
 
+export async function sendRoomMessage(
+  roomId: string,
+  text: string
+): Promise<RoomChatMessage> {
+  const client = requireSupabase();
+
+  const { data, error } = await client.rpc("send_room_message", {
+    p_room_id: roomId,
+    p_text: text.trim(),
+  });
+
+  if (error) {
+    throw new Error(error.message);
+  }
+
+  return data as RoomChatMessage;
+}
+
+export async function markRoomChatRead(
+  roomId: string,
+  readAt?: string
+): Promise<string | null> {
+  const client = requireSupabase();
+
+  const { data, error } = await client.rpc("mark_room_chat_read", {
+    p_room_id: roomId,
+    p_read_at: readAt ?? new Date().toISOString(),
+  });
+
+  if (error) {
+    throw new Error(error.message);
+  }
+
+  return (data as string | null) ?? null;
+}
+
 export async function endRoom(roomId: string): Promise<Room> {
   const client = requireSupabase();
 
@@ -263,6 +301,8 @@ export async function endRoom(roomId: string): Promise<Room> {
 export interface RoomRealtimeCallbacks {
   onPlaybackCommand?: (payload: PlaybackCommandPayload) => void;
   onChatMessage?: (message: RoomChatMessage) => void;
+  onReadReceipt?: (payload: ReadReceiptPayload) => void;
+  onTyping?: (payload: TypingPayload) => void;
   onRoomUpdated?: (payload: RoomUpdatedPayload) => void;
   onPresenceSync?: (onlineGuestIds: string[], members: PresenceState[]) => void;
   onPresenceJoin?: (member: PresenceState) => void;
@@ -277,6 +317,8 @@ export function subscribeToRoomRealtime(
 ): {
   sendPlaybackCommand: (payload: PlaybackCommandPayload) => Promise<void>;
   sendChatMessage: (message: RoomChatMessage) => Promise<void>;
+  sendReadReceipt: (payload: ReadReceiptPayload) => Promise<void>;
+  sendTyping: (payload: TypingPayload) => Promise<void>;
   sendRoomUpdated: (payload: RoomUpdatedPayload) => Promise<void>;
   unsubscribe: () => Promise<void>;
 } {
@@ -294,6 +336,14 @@ export function subscribeToRoomRealtime(
 
   channel.on("broadcast", { event: "chat_message" }, ({ payload }) => {
     callbacks.onChatMessage?.(payload as RoomChatMessage);
+  });
+
+  channel.on("broadcast", { event: "read_receipt" }, ({ payload }) => {
+    callbacks.onReadReceipt?.(payload as ReadReceiptPayload);
+  });
+
+  channel.on("broadcast", { event: "typing" }, ({ payload }) => {
+    callbacks.onTyping?.(payload as TypingPayload);
   });
 
   channel.on("broadcast", { event: "room_updated" }, ({ payload }) => {
@@ -351,6 +401,20 @@ export function subscribeToRoomRealtime(
         type: "broadcast",
         event: "chat_message",
         payload: message,
+      });
+    },
+    sendReadReceipt: async (payload: ReadReceiptPayload) => {
+      await channel.send({
+        type: "broadcast",
+        event: "read_receipt",
+        payload,
+      });
+    },
+    sendTyping: async (payload: TypingPayload) => {
+      await channel.send({
+        type: "broadcast",
+        event: "typing",
+        payload,
       });
     },
     sendRoomUpdated: async (payload: RoomUpdatedPayload) => {

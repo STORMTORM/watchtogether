@@ -9,24 +9,23 @@
     "userInterfaceStyle": "dark",
     "backgroundColor": "#090909",
     "ios": {
-      "icon": "./assets/expo.icon",
-      "bundleIdentifier": "com.shubhamm11.watchtogether",
-      "infoPlist": {
-        "NSBonjourServices": [
-          "_expo._tcp"
-        ],
-        "NSLocalNetworkUsageDescription": "WatchTogether uses the local network to discover and connect to Expo development servers."
-      }
+      "icon": "./assets/images/icon.png",
+      "bundleIdentifier": "com.watchtogether.app"
     },
     "android": {
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
-        "foregroundImage": "./assets/images/android-icon-foreground.png",
-        "backgroundImage": "./assets/images/android-icon-background.png",
-        "monochromeImage": "./assets/images/android-icon-monochrome.png"
+        "backgroundColor": "#FFFFFF",
+        "foregroundImage": "./assets/images/icon.png"
       },
       "predictiveBackGestureEnabled": false,
-      "package": "com.shubhamm11.watchtogether"
+      "package": "com.watchtogether.app",
+      "blockedPermissions": [
+        "android.permission.SYSTEM_ALERT_WINDOW",
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.WRITE_EXTERNAL_STORAGE",
+        "android.permission.USE_BIOMETRIC",
+        "android.permission.USE_FINGERPRINT"
+      ]
     },
     "web": {
       "output": "server",
