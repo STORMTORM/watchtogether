@@ -6,7 +6,7 @@ export interface Room {
   id: string;
   room_code: string;
   name: string;
-  is_public: boolean;
+  is_public?: boolean;
   host_guest_id: string | null;
   status: RoomStatus;
   selected_media_id: string | null;
@@ -56,7 +56,6 @@ export interface GuestIdentity {
 
 export interface CreateRoomInput {
   name: string;
-  isPublic: boolean;
   selectedMediaTitle?: string | null;
 }
 
@@ -110,6 +109,15 @@ export interface TypingPayload {
   guestId: string;
   displayName: string;
   isTyping: boolean;
+}
+
+export interface MediaDownloadStatusPayload {
+  guestId: string;
+  displayName: string;
+  driveUrl: string;
+  status: "none" | "downloading" | "paused" | "completed" | "error";
+  progress: number;
+  sentAt: string;
 }
 
 export interface RoomUpdatedPayload {

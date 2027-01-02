@@ -11,13 +11,11 @@ import {
 } from "@gorhom/bottom-sheet";
 import { useQueryClient } from "@tanstack/react-query";
 import { router } from "expo-router";
-import { Lock } from "lucide-react-native";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
   Pressable,
-  Switch,
   Text,
   View,
 } from "react-native";
@@ -38,7 +36,6 @@ export const CreateRoomBottomSheet = memo(function CreateRoomBottomSheet({
 	const queryClient = useQueryClient();
 
 	const [name, setName] = useState("");
-	const [isPrivate, setIsPrivate] = useState(true);
 	const [nameError, setNameError] = useState<string | null>(null);
 	const [submitting, setSubmitting] = useState(false);
 
@@ -59,7 +56,6 @@ export const CreateRoomBottomSheet = memo(function CreateRoomBottomSheet({
 	const handleDismiss = useCallback(() => {
 		isPresentedRef.current = false;
 		setName("");
-		setIsPrivate(true);
 		setNameError(null);
 		onClose();
 	}, [onClose]);
@@ -97,16 +93,10 @@ export const CreateRoomBottomSheet = memo(function CreateRoomBottomSheet({
 			setSubmitting(true);
 			const room = await createRoom({
 				name: trimmed,
-				isPublic: !isPrivate,
 			});
-			await Promise.all([
-				queryClient.invalidateQueries({
-					queryKey: queryKeys.publicRooms,
-				}),
-				queryClient.invalidateQueries({
-					queryKey: queryKeys.joinedRooms,
-				}),
-			]);
+			await queryClient.invalidateQueries({
+				queryKey: queryKeys.joinedRooms,
+			});
 			await queryClient.fetchQuery({
 				queryKey: queryKeys.roomDetails(room.id),
 				queryFn: () => fetchRoomDetails(room.id),
@@ -192,29 +182,6 @@ export const CreateRoomBottomSheet = memo(function CreateRoomBottomSheet({
 								{nameError}
 							</Text>
 						) : null}
-					</View>
-
-					{/* Private Room Toggle */}
-					<View className="flex-row items-center justify-between gap-4 rounded-2xl border border-border bg-bg p-2">
-						<View className="flex-1 flex-row items-center gap-3">
-							<View className="h-9 w-9 items-center justify-center rounded-xl bg-elevated">
-								<Lock size={17} color={THEME.accent} />
-							</View>
-							<View className="flex-1 gap-0.5">
-								<Text className="text-sm font-semibold text-primary">
-									Private Room
-								</Text>
-							</View>
-						</View>
-						<Switch
-							value={isPrivate}
-							onValueChange={setIsPrivate}
-							trackColor={{
-								false: "#262626",
-								true: THEME.accent,
-							}}
-							thumbColor={isPrivate ? "#090909" : "#F5F5F5"}
-						/>
 					</View>
 
 					{/* Submit */}

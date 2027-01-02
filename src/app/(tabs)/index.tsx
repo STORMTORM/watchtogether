@@ -6,7 +6,6 @@ import { SurfaceCard } from "@/components/ui/SurfaceCard";
 import { queryKeys } from "@/hooks/queryKeys";
 import { useIdentity } from "@/hooks/useIdentity";
 import { useJoinedRooms } from "@/hooks/useJoinedRooms";
-import { usePublicRooms } from "@/hooks/usePublicRooms";
 import { isSupabaseConfigured } from "@/lib/supabase";
 import { THEME } from "@/lib/theme";
 import { fetchRoomDetails, joinRoomByCode } from "@/services/roomService";
@@ -16,9 +15,7 @@ import * as Haptics from "expo-haptics";
 import { router } from "expo-router";
 import {
   Bookmark,
-  Globe,
   Hash,
-  Lock,
   Pencil,
   Plus,
   Users,
@@ -37,6 +34,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 export default function HomeScreen() {
 	const queryClient = useQueryClient();
 	const {
+		guestId,
 		username,
 		initializationError,
 		retryInitialization,
@@ -45,14 +43,6 @@ export default function HomeScreen() {
 		data: joinedRooms = [],
 		isLoading: isLoadingJoined,
 	} = useJoinedRooms();
-	const {
-		data: publicRooms = [],
-		isLoading,
-		error,
-	} = usePublicRooms();
-
-	const joinedIds = new Set(joinedRooms.map((r) => r.id));
-	const discoverPublicRooms = publicRooms.filter((r) => !joinedIds.has(r.id));
 
 	const [joiningRoomId, setJoiningRoomId] = useState<string | null>(null);
 	const [isCreateOpen, setIsCreateOpen] = useState(false);
@@ -63,50 +53,24 @@ export default function HomeScreen() {
 		if (!isSupabaseConfigured) return;
 		try {
 			setJoiningRoomId(room.id);
-			await queryClient.fetchQuery({
+			const details = await queryClient.fetchQuery({
 				queryKey: queryKeys.roomDetails(room.id),
 				queryFn: () => fetchRoomDetails(room.id),
 			});
+			const isMember = Boolean(
+				guestId &&
+					details.participants.some((p) => p.guest_id === guestId),
+			);
+			if (!isMember && details.room.status !== "ended") {
+				await joinRoomByCode({ roomCode: room.room_code });
+				await queryClient.invalidateQueries({
+					queryKey: queryKeys.joinedRooms,
+				});
+			}
 			router.push(`/room/${room.id}`);
 		} catch (err) {
 			Alert.alert(
 				"Could not open room",
-				err instanceof Error ? err.message : "Unknown error",
-			);
-		} finally {
-			setJoiningRoomId(null);
-		}
-	};
-
-	const handleJoinPublicRoom = async (room: Room) => {
-		if (!isSupabaseConfigured) {
-			Alert.alert(
-				"Supabase not configured",
-				"Add your Supabase URL and anon key to .env to join live rooms.",
-			);
-			return;
-		}
-
-		try {
-			setJoiningRoomId(room.id);
-			const { room: joined, is_new_member } = await joinRoomByCode({
-				roomCode: room.room_code,
-			});
-			await queryClient.invalidateQueries({
-				queryKey: queryKeys.joinedRooms,
-			});
-			await queryClient.fetchQuery({
-				queryKey: queryKeys.roomDetails(joined.id),
-				queryFn: () => fetchRoomDetails(joined.id),
-			});
-			router.push(
-				is_new_member
-					? `/room/${joined.id}?justJoined=1`
-					: `/room/${joined.id}`,
-			);
-		} catch (err) {
-			Alert.alert(
-				"Could not join room",
 				err instanceof Error ? err.message : "Unknown error",
 			);
 		} finally {
@@ -237,22 +201,12 @@ export default function HomeScreen() {
 										>
 											<SurfaceCard className="flex-row items-center justify-between gap-3">
 												<View className="flex-1 gap-1">
-													<View className="flex-row items-center gap-1.5">
-														{!room.is_public ? (
-															<Lock
-																size={13}
-																color={
-																	THEME.secondary
-																}
-															/>
-														) : null}
-														<Text
-															className="flex-1 text-base font-semibold text-primary"
-															numberOfLines={1}
-														>
-															{room.name}
-														</Text>
-													</View>
+													<Text
+														className="text-base font-semibold text-primary"
+														numberOfLines={1}
+													>
+														{room.name}
+													</Text>
 													<Text className="font-mono text-xs tracking-widest text-secondary">
 														{room.room_code}
 													</Text>
@@ -284,110 +238,17 @@ export default function HomeScreen() {
 							</View>
 						)}
 					</View>
-				) : null}
-
-				{/* Public Rooms */}
-				<View className="gap-3 pt-1">
-					<View className="flex-row items-center justify-between">
-						<View className="flex-row items-center gap-2">
-							<Globe size={16} color={THEME.secondary} />
-							<Text className="text-xs font-semibold uppercase tracking-wider text-secondary">
-								Public Rooms
-							</Text>
-						</View>
-						<Text className="text-xs text-secondary">
-							{discoverPublicRooms.length} active
+				) : (
+					<SurfaceCard className="items-center gap-2 py-8">
+						<Users size={22} color={THEME.secondary} />
+						<Text className="text-sm font-medium text-primary">
+							No rooms yet
 						</Text>
-					</View>
-
-					{isLoading ? (
-						<View className="gap-3">
-							{[0, 1, 2].map((idx) => (
-								<SurfaceCard
-									key={idx}
-									className="flex-row items-center justify-between gap-3"
-								>
-									<View className="flex-1 gap-2">
-										<Skeleton className="h-4 w-40" />
-										<Skeleton className="h-3 w-20" />
-									</View>
-									<Skeleton className="h-5 w-10 rounded-full" />
-								</SurfaceCard>
-							))}
-						</View>
-					) : error ? (
-						<SurfaceCard className="gap-2">
-							<Text className="text-sm font-medium text-[#F87171]">
-								Unable to load public rooms
-							</Text>
-							<Text className="text-xs text-secondary">
-								{error instanceof Error
-									? error.message
-									: "Check connection"}
-							</Text>
-						</SurfaceCard>
-					) : discoverPublicRooms.length === 0 ? (
-						<SurfaceCard className="items-center gap-2 py-8">
-							<Users size={22} color={THEME.secondary} />
-							<Text className="text-sm font-medium text-primary">
-								No new public rooms right now
-							</Text>
-							<Text className="text-center text-xs text-secondary">
-								{isSupabaseConfigured
-									? "Create a public room to start a shared watch party."
-									: "Configure Supabase to discover and join live public rooms."}
-							</Text>
-						</SurfaceCard>
-					) : (
-						<View className="gap-3">
-							{discoverPublicRooms.map((room) => {
-								const isJoining = joiningRoomId === room.id;
-								return (
-									<Pressable
-										key={room.id}
-										onPress={() =>
-											handleJoinPublicRoom(room)
-										}
-										disabled={isJoining}
-										className="active:opacity-80"
-									>
-										<SurfaceCard className="flex-row items-center justify-between gap-3">
-											<View className="flex-1 gap-1">
-												<Text
-													className="text-base font-semibold text-primary"
-													numberOfLines={1}
-												>
-													{room.name}
-												</Text>
-												<Text className="font-mono text-xs tracking-widest text-secondary">
-													{room.room_code}
-												</Text>
-											</View>
-
-											{isJoining ? (
-												<ActivityIndicator
-													size="small"
-													color={THEME.accent}
-												/>
-											) : (
-												<View className="flex-row items-center gap-1.5">
-													<Users
-														size={16}
-														color={THEME.secondary}
-													/>
-													<Text className="text-sm font-medium text-secondary">
-														{room.participant_count ??
-															0}
-													</Text>
-												</View>
-											)}
-										</SurfaceCard>
-									</Pressable>
-								);
-							})}
-						</View>
-					)}
-				</View>
+						<Text className="text-center text-xs text-secondary">
+							Create a room or join one with a code.
+						</Text>
+					</SurfaceCard>
+				)}
 			</ScrollView>
 			<CreateRoomBottomSheet
 				visible={isCreateOpen}

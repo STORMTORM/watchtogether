@@ -11,12 +11,14 @@ import type {
   RoomChatMessage,
   RoomMediaItem,
 } from "@/types/room";
+import { StatusBar } from "expo-status-bar";
 import { useEvent, useEventListener } from "expo";
 import * as Haptics from "expo-haptics";
 import { activateKeepAwakeAsync, deactivateKeepAwake } from "expo-keep-awake";
 import * as ScreenOrientation from "expo-screen-orientation";
-import { useVideoPlayer, VideoView } from "expo-video";
+import { type SubtitleTrack, useVideoPlayer, VideoView } from "expo-video";
 import {
+  Captions,
   ChevronsLeft,
   ChevronsRight,
   Download,
@@ -41,14 +43,18 @@ import {
   ActivityIndicator,
   AppState,
   type AppStateStatus,
+  Keyboard,
   type LayoutChangeEvent,
   Modal,
   Pressable,
   Text,
+  useWindowDimensions,
   View,
 } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, {
+  FadeIn,
+  FadeOut,
   useAnimatedStyle,
   useSharedValue,
   withTiming,
@@ -74,7 +80,17 @@ interface RoomVideoPlayerProps {
     nextPosition: number
   ) => Promise<void>;
   onDownloadMedia: (item: RoomMediaItem) => Promise<void>;
-  onRefreshRoom: () => Promise<unknown>;
+  onPauseDownload?: (downloadId: string) => void;
+  onResumeDownload?: (downloadId: string) => void;
+  onFullscreenChange?: (isFullscreen: boolean) => void;
+  onRefreshRoom: () => Promise<{ data?: { room?: Room } } | unknown>;
+}
+
+const EPISODE_TITLE_RE = /^.+?\s+S\d{2}E\d{2}\s*·\s*(.+)$/;
+
+function getDisplayMediaTitle(rawTitle: string): string {
+  const match = rawTitle.match(EPISODE_TITLE_RE);
+  return match ? match[1].trim() : rawTitle;
 }
 
 function getLiveRoomPosition(room: Room): number {
@@ -101,24 +117,42 @@ export const RoomVideoPlayer = forwardRef<
     currentGuestId,
     onDispatchCommand,
     onDownloadMedia,
+    onPauseDownload,
+    onResumeDownload,
+    onFullscreenChange,
     onRefreshRoom,
   },
   ref
 ) {
   const insets = useSafeAreaInsets();
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
+  const portraitPlayerWidth = Math.min(windowWidth, windowHeight);
+  const portraitPlayerHeight = Math.round((portraitPlayerWidth * 9) / 16);
+  const isMountedRef = useRef(true);
   const hasSeededRef = useRef(false);
   const startedDownloadRef = useRef(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const catchUpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hostPlaySyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
   const seekIndicatorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null
   );
-  const chatPopupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const chatPopupTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(
+    new Map()
+  );
   const lastSeenChatIdRef = useRef<string | null>(
     latestChatMessage?.id ?? null
   );
   const hasSubscribedOnceRef = useRef(realtimeStatus === "SUBSCRIBED");
   const prevRealtimeStatusRef = useRef(realtimeStatus);
   const lastLocalActionAtRef = useRef(0);
+  const lastRemoteCommandRef = useRef<{
+    position: number;
+    playbackStatus: PlaybackStatus;
+    receivedAtMs: number;
+  } | null>(null);
   const roomRef = useRef(room);
   useEffect(() => {
     roomRef.current = room;
@@ -128,8 +162,13 @@ export const RoomVideoPlayer = forwardRef<
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [controlsTick, setControlsTick] = useState(0);
   const [loadedUri, setLoadedUri] = useState<string | null>(null);
+  const [errorForUri, setErrorForUri] = useState<string | null>(null);
   const [durationSeconds, setDurationSeconds] = useState(0);
   const [scrubPosition, setScrubPosition] = useState<number | null>(null);
+  const scrubPositionRef = useRef<number | null>(null);
+  useEffect(() => {
+    scrubPositionRef.current = scrubPosition;
+  }, [scrubPosition]);
   const [trackWidth, setTrackWidth] = useState(1);
   const [playerWidth, setPlayerWidth] = useState(320);
   const [actionToast, setActionToast] = useState<{
@@ -139,12 +178,9 @@ export const RoomVideoPlayer = forwardRef<
   } | null>(null);
   const toastOpacity = useSharedValue(0);
   const toastTranslateY = useSharedValue(-6);
-  const [chatPopup, setChatPopup] = useState<{
-    senderName: string;
-    text: string;
-  } | null>(null);
-  const chatPopupOpacity = useSharedValue(0);
-  const chatPopupTranslateY = useSharedValue(8);
+  const [chatPopups, setChatPopups] = useState<
+    { id: string; senderName: string; text: string }[]
+  >([]);
   const [seekIndicator, setSeekIndicator] = useState<{
     side: "left" | "right";
     seconds: number;
@@ -166,7 +202,55 @@ export const RoomVideoPlayer = forwardRef<
     p.timeUpdateEventInterval = 0.5;
     p.loop = false;
     p.staysActiveInBackground = true;
+    p.preservesPitch = true;
   });
+
+  const resetPlaybackRate = useCallback(() => {
+    if (catchUpTimerRef.current) {
+      clearTimeout(catchUpTimerRef.current);
+      catchUpTimerRef.current = null;
+    }
+    if (player.playbackRate !== 1) {
+      player.playbackRate = 1;
+    }
+  }, [player]);
+
+  const applySmoothDriftCorrection = useCallback(
+    (targetPosition: number, hardSeekThreshold: number) => {
+      const current = player.currentTime ?? 0;
+      const diff = targetPosition - current; // positive = we are behind
+      const absDiff = Math.abs(diff);
+
+      if (absDiff < 0.5) {
+        resetPlaybackRate();
+        return;
+      }
+
+      if (absDiff > hardSeekThreshold) {
+        resetPlaybackRate();
+        player.currentTime = targetPosition;
+        return;
+      }
+
+      // Gently nudge speed (1.06x / 0.94x) to catch up without a visible jump
+      const nudge = diff > 0 ? 0.06 : -0.06;
+      player.preservesPitch = true;
+      player.playbackRate = 1 + nudge;
+
+      if (catchUpTimerRef.current) {
+        clearTimeout(catchUpTimerRef.current);
+      }
+      const durationMs = Math.min(
+        10000,
+        Math.max(800, Math.round((absDiff / Math.abs(nudge)) * 1000))
+      );
+      catchUpTimerRef.current = setTimeout(() => {
+        catchUpTimerRef.current = null;
+        player.playbackRate = 1;
+      }, durationMs);
+    },
+    [player, resetPlaybackRate]
+  );
 
   const { isPlaying } = useEvent(player, "playingChange", {
     isPlaying: player.playing,
@@ -177,38 +261,100 @@ export const RoomVideoPlayer = forwardRef<
     currentOffsetFromLive: null,
     bufferedPosition: 0,
   });
+  const [availableSubtitleTracks, setAvailableSubtitleTracks] = useState<
+    SubtitleTrack[]
+  >([]);
+  const [activeSubtitleTrack, setActiveSubtitleTrack] =
+    useState<SubtitleTrack | null>(null);
 
   const syncInitialPlayback = useCallback(() => {
     const latestRoom = roomRef.current;
     if (!latestRoom || !localVideoUri || hasSeededRef.current) return;
     hasSeededRef.current = true;
 
-    const targetPos = getLiveRoomPosition(latestRoom);
+    const remote = lastRemoteCommandRef.current;
+    let targetPos = getLiveRoomPosition(latestRoom);
+    let targetStatus: PlaybackStatus = latestRoom.playback_status;
+
+    if (remote && Date.now() - remote.receivedAtMs < 60000) {
+      const elapsed =
+        remote.playbackStatus === "playing"
+          ? Math.max(0, (Date.now() - remote.receivedAtMs) / 1000)
+          : 0;
+      targetPos = Math.max(0, remote.position + elapsed);
+      targetStatus = remote.playbackStatus;
+    }
+
     if (targetPos > 0) {
       player.currentTime = targetPos;
     }
 
-    if (startedDownloadRef.current) {
-      startedDownloadRef.current = false;
-      player.pause();
-    } else if (latestRoom.playback_status === "playing") {
+    if (targetStatus === "playing") {
       player.play();
     } else {
       player.pause();
     }
-  }, [localVideoUri, player]);
+
+    // If a download just completed, reconcile against the freshest DB snapshot
+    // in case we missed commands before subscribing or joining.
+    if (startedDownloadRef.current) {
+      startedDownloadRef.current = false;
+      void onRefreshRoom().then((result) => {
+        if (!isMountedRef.current) return;
+        const freshRoom = (
+          result as { data?: { room?: Room } } | undefined
+        )?.data?.room;
+        if (!freshRoom || player.status !== "readyToPlay") return;
+        const latestRemote = lastRemoteCommandRef.current;
+        if (latestRemote && Date.now() - latestRemote.receivedAtMs < 15000) {
+          return;
+        }
+        const freshPos = Math.max(0, getLiveRoomPosition(freshRoom));
+        if (Math.abs((player.currentTime ?? 0) - freshPos) > 2.0) {
+          player.currentTime = freshPos;
+        }
+        if (freshRoom.playback_status === "playing") {
+          player.play();
+        } else {
+          player.pause();
+        }
+      });
+    }
+  }, [localVideoUri, onRefreshRoom, player]);
 
   useEventListener(player, "sourceLoad", ({ duration }) => {
+    setErrorForUri(null);
     setLoadedUri(localVideoUri);
     setDurationSeconds(duration > 0 ? duration : 0);
+    setAvailableSubtitleTracks(player.availableSubtitleTracks ?? []);
+    setActiveSubtitleTrack(player.subtitleTrack ?? null);
     if (player.status === "readyToPlay") {
       syncInitialPlayback();
     }
   });
 
+  useEventListener(
+    player,
+    "availableSubtitleTracksChange",
+    ({ availableSubtitleTracks: tracks }) => {
+      setAvailableSubtitleTracks(tracks);
+    }
+  );
+
+  useEventListener(
+    player,
+    "subtitleTrackChange",
+    ({ subtitleTrack: track }) => {
+      setActiveSubtitleTrack(track);
+    }
+  );
+
   useEventListener(player, "statusChange", ({ status }) => {
     if (status === "readyToPlay") {
+      setErrorForUri(null);
       syncInitialPlayback();
+    } else if (status === "error" && localVideoUri) {
+      setErrorForUri(localVideoUri);
     }
   });
 
@@ -242,15 +388,14 @@ export const RoomVideoPlayer = forwardRef<
     transform: [{ translateY: toastTranslateY.value }],
   }));
 
-  const animatedChatPopupStyle = useAnimatedStyle(() => ({
-    opacity: chatPopupOpacity.value,
-    transform: [{ translateY: chatPopupTranslateY.value }],
-  }));
-
   useEffect(() => {
+    const timers = chatPopupTimersRef.current;
     if (!isFullscreen) {
-      if (chatPopupTimerRef.current) clearTimeout(chatPopupTimerRef.current);
-      setChatPopup(null);
+      for (const timer of timers.values()) {
+        clearTimeout(timer);
+      }
+      timers.clear();
+      setChatPopups([]);
       if (latestChatMessage) {
         lastSeenChatIdRef.current = latestChatMessage.id;
       }
@@ -268,36 +413,42 @@ export const RoomVideoPlayer = forwardRef<
       return;
     }
 
-    setChatPopup({
+    const popupId = latestChatMessage.id;
+    const entry = {
+      id: popupId,
       senderName: latestChatMessage.senderName ?? "Someone",
       text: latestChatMessage.text,
-    });
-    chatPopupOpacity.value = withTiming(1, { duration: 180 });
-    chatPopupTranslateY.value = withTiming(0, { duration: 200 });
+    };
 
-    if (chatPopupTimerRef.current) clearTimeout(chatPopupTimerRef.current);
-    chatPopupTimerRef.current = setTimeout(() => {
-      chatPopupOpacity.value = withTiming(0, { duration: 220 });
-      chatPopupTranslateY.value = withTiming(6, { duration: 220 });
-      chatPopupTimerRef.current = setTimeout(() => setChatPopup(null), 230);
-    }, 3500);
-  }, [
-    chatPopupOpacity,
-    chatPopupTranslateY,
-    currentGuestId,
-    isFullscreen,
-    latestChatMessage,
-  ]);
+    setChatPopups((prev) => {
+      if (prev.some((p) => p.id === popupId)) return prev;
+      return [...prev.slice(-2), entry];
+    });
+
+    const timer = setTimeout(() => {
+      timers.delete(popupId);
+      setChatPopups((prev) => prev.filter((p) => p.id !== popupId));
+    }, 5000);
+    timers.set(popupId, timer);
+  }, [currentGuestId, isFullscreen, latestChatMessage]);
 
   useEffect(() => {
+    isMountedRef.current = true;
+    const timers = chatPopupTimersRef.current;
     return () => {
+      isMountedRef.current = false;
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (catchUpTimerRef.current) clearTimeout(catchUpTimerRef.current);
+      if (hostPlaySyncTimerRef.current) {
+        clearTimeout(hostPlaySyncTimerRef.current);
+      }
       if (seekIndicatorTimerRef.current) {
         clearTimeout(seekIndicatorTimerRef.current);
       }
-      if (chatPopupTimerRef.current) {
-        clearTimeout(chatPopupTimerRef.current);
+      for (const timer of timers.values()) {
+        clearTimeout(timer);
       }
+      timers.clear();
       void deactivateKeepAwake("room-playback").catch(() => {});
       void ScreenOrientation.lockAsync(
         ScreenOrientation.OrientationLock.PORTRAIT_UP
@@ -310,8 +461,25 @@ export const RoomVideoPlayer = forwardRef<
     () => ({
       applyRemoteCommand: (payload: PlaybackCommandPayload) => {
         const sentMs = payload.sentAt ? Date.parse(payload.sentAt) : NaN;
+
+        // Always remember the latest remote playback state even while downloading
+        // or before the player reaches readyToPlay, so we seek to the live spot once ready.
+        lastRemoteCommandRef.current = {
+          position: Math.max(0, payload.position),
+          playbackStatus: payload.playbackStatus,
+          receivedAtMs: Date.now(),
+        };
+
+        if (scrubPositionRef.current !== null) {
+          return;
+        }
+
         if (payload.type === "sync_state") {
-          if (!localVideoUri || player.status !== "readyToPlay") {
+          if (
+            !localVideoUri ||
+            player.status !== "readyToPlay" ||
+            scrubPositionRef.current !== null
+          ) {
             return;
           }
           const lastLocalAt = lastLocalActionAtRef.current;
@@ -336,31 +504,91 @@ export const RoomVideoPlayer = forwardRef<
           showToast({ type: "pause", actor });
         }
 
-        const transitSeconds =
-          payload.playbackStatus === "playing" && !Number.isNaN(sentMs)
-            ? Math.min(5, Math.max(0, (Date.now() - sentMs) / 1000))
-            : 0;
+        // Use a tiny fixed latency estimate instead of raw cross-phone Date.now() - sentMs
+        // so clock skew between two devices never causes repeated jumps.
+        const transitSeconds = payload.playbackStatus === "playing" ? 0.12 : 0;
         const targetPosition = Math.max(0, payload.position + transitSeconds);
+        const isFromHost = Boolean(
+          roomRef.current?.host_guest_id &&
+            payload.senderGuestId === roomRef.current.host_guest_id
+        );
 
-        const driftThreshold = payload.type === "sync_state" ? 1.5 : 1.2;
-        if (
-          payload.type === "seek" ||
-          Math.abs((player.currentTime ?? 0) - targetPosition) > driftThreshold
-        ) {
+        if (payload.type === "seek") {
+          resetPlaybackRate();
           player.currentTime = targetPosition;
+        } else if (payload.type === "sync_state") {
+          if (payload.playbackStatus === "playing") {
+            applySmoothDriftCorrection(targetPosition, 3.5);
+          } else {
+            resetPlaybackRate();
+            if (
+              isFromHost &&
+              Math.abs((player.currentTime ?? 0) - targetPosition) > 3.5
+            ) {
+              player.currentTime = targetPosition;
+            }
+          }
+        } else if (payload.type === "pause") {
+          // Pause in place when a non-host pauses so a lagging viewer never pulls others back.
+          resetPlaybackRate();
+          if (
+            isFromHost &&
+            Math.abs((player.currentTime ?? 0) - targetPosition) > 1.5
+          ) {
+            player.currentTime = targetPosition;
+          }
+        } else {
+          // On Play: always lock everyone to the host's exact timestamp.
+          resetPlaybackRate();
+          if (isFromHost) {
+            if (Math.abs((player.currentTime ?? 0) - targetPosition) > 0.6) {
+              player.currentTime = targetPosition;
+            }
+          } else if (isHost) {
+            // A guest pressed Play while potentially drifted: start playing and
+            // immediately broadcast the host's authoritative timestamp so everyone converges.
+            if (hostPlaySyncTimerRef.current) {
+              clearTimeout(hostPlaySyncTimerRef.current);
+            }
+            hostPlaySyncTimerRef.current = setTimeout(() => {
+              hostPlaySyncTimerRef.current = null;
+              if (!isMountedRef.current) return;
+              void onDispatchCommand(
+                "sync_state",
+                "playing",
+                player.currentTime ?? 0
+              );
+            }, 150);
+          } else if (Math.abs((player.currentTime ?? 0) - targetPosition) > 2.5) {
+            player.currentTime = targetPosition;
+          }
         }
 
         if (payload.playbackStatus === "playing") {
           player.play();
         } else {
+          resetPlaybackRate();
           player.pause();
         }
       },
       resetForNewMedia: () => {
+        resetPlaybackRate();
+        lastRemoteCommandRef.current = null;
         hasSeededRef.current = false;
+        setLoadedUri(null);
+        setErrorForUri(null);
+        setDurationSeconds(0);
       },
     }),
-    [localVideoUri, player, showToast]
+    [
+      applySmoothDriftCorrection,
+      isHost,
+      localVideoUri,
+      onDispatchCommand,
+      player,
+      resetPlaybackRate,
+      showToast,
+    ]
   );
 
   // Auto-hide controls after 3s while playing
@@ -394,30 +622,42 @@ export const RoomVideoPlayer = forwardRef<
     }
     const timer = setInterval(() => {
       void onDispatchCommand("sync_state", "playing", player.currentTime ?? 0);
-    }, 12000);
+    }, 6000);
     return () => clearInterval(timer);
   }, [isHost, isPlaying, localVideoUri, onDispatchCommand, player, realtimeStatus]);
 
   const resyncFromRoom = useCallback(() => {
     if (!localVideoUri) return;
-    void onRefreshRoom().then(() => {
-      const latestRoom = roomRef.current;
+    void onRefreshRoom().then((result) => {
+      if (!isMountedRef.current) return;
+      const freshRoom = (
+        result as { data?: { room?: Room } } | undefined
+      )?.data?.room;
+      const latestRoom = freshRoom ?? roomRef.current;
       if (!latestRoom) return;
       if (player.status !== "readyToPlay") {
         hasSeededRef.current = false;
         return;
       }
       const targetPos = Math.max(0, getLiveRoomPosition(latestRoom));
-      if (Math.abs((player.currentTime ?? 0) - targetPos) > 1.2) {
-        player.currentTime = targetPos;
-      }
       if (latestRoom.playback_status === "playing") {
+        applySmoothDriftCorrection(targetPos, 3.5);
         player.play();
       } else {
+        resetPlaybackRate();
+        if (Math.abs((player.currentTime ?? 0) - targetPos) > 2.0) {
+          player.currentTime = targetPos;
+        }
         player.pause();
       }
     });
-  }, [localVideoUri, onRefreshRoom, player]);
+  }, [
+    applySmoothDriftCorrection,
+    localVideoUri,
+    onRefreshRoom,
+    player,
+    resetPlaybackRate,
+  ]);
 
   // Resync when returning to foreground
   useEffect(() => {
@@ -454,24 +694,49 @@ export const RoomVideoPlayer = forwardRef<
   }, []);
 
   const enterFullscreen = useCallback(() => {
+    Keyboard.dismiss();
     dragY.value = 0;
     controlsOpacity.value = 0;
     setShowControls(false);
     setIsFullscreen(true);
+    onFullscreenChange?.(true);
     void ScreenOrientation.lockAsync(
       ScreenOrientation.OrientationLock.LANDSCAPE
     ).catch(() => {});
-  }, [controlsOpacity, dragY]);
+  }, [controlsOpacity, dragY, onFullscreenChange]);
 
   const exitFullscreen = useCallback(() => {
+    Keyboard.dismiss();
     dragY.value = 0;
     controlsOpacity.value = 0;
     setShowControls(false);
     setIsFullscreen(false);
+    onFullscreenChange?.(false);
     void ScreenOrientation.lockAsync(
       ScreenOrientation.OrientationLock.PORTRAIT_UP
     ).catch(() => {});
-  }, [controlsOpacity, dragY]);
+  }, [controlsOpacity, dragY, onFullscreenChange]);
+
+  const toggleSubtitles = useCallback(() => {
+    if (availableSubtitleTracks.length === 0) return;
+    void Haptics.selectionAsync().catch(() => {});
+    bumpControls();
+    if (!activeSubtitleTrack) {
+      player.subtitleTrack = availableSubtitleTracks[0];
+      return;
+    }
+    const currentIdx = availableSubtitleTracks.findIndex(
+      (t) =>
+        (t.id && t.id === activeSubtitleTrack.id) ||
+        (t.language === activeSubtitleTrack.language &&
+          t.label === activeSubtitleTrack.label)
+    );
+    const nextIdx = currentIdx + 1;
+    player.subtitleTrack =
+      nextIdx < availableSubtitleTracks.length
+        ? availableSubtitleTracks[nextIdx]
+        : null;
+  }, [activeSubtitleTrack, availableSubtitleTracks, bumpControls, player]);
 
   const toggleFullscreen = useCallback(() => {
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
@@ -687,8 +952,10 @@ export const RoomVideoPlayer = forwardRef<
     durationSeconds > 0
       ? Math.min(100, Math.max(0, (displayedPosition / durationSeconds) * 100))
       : 0;
-  const isVideoLoading = Boolean(localVideoUri) && loadedUri !== localVideoUri;
-  const controlsVisible = showControls && !isVideoLoading;
+  const isPlaybackError = Boolean(localVideoUri) && errorForUri === localVideoUri;
+  const isVideoLoading =
+    Boolean(localVideoUri) && !isPlaybackError && loadedUri !== localVideoUri;
+  const controlsVisible = showControls && !isVideoLoading && !isPlaybackError;
 
   useEffect(() => {
     controlsOpacity.value = withTiming(controlsVisible ? 1 : 0, {
@@ -814,52 +1081,79 @@ export const RoomVideoPlayer = forwardRef<
         </Animated.View>
       ) : null}
 
-      {fullscreen && chatPopup ? (
-        <Animated.View
+      {fullscreen && chatPopups.length > 0 ? (
+        <View
           pointerEvents="none"
-          style={[
-            {
-              bottom: Math.max(insets.bottom, 16) + 44,
-              right: Math.max(insets.right, 20),
-              maxWidth: 240,
-              shadowColor: "#000",
-              shadowOpacity: 0.35,
-              shadowRadius: 12,
-              shadowOffset: { width: 0, height: 4 },
-            },
-            animatedChatPopupStyle,
-          ]}
-          className="absolute"
+          style={{
+            bottom: Math.max(insets.bottom, 16) + 44,
+            right: Math.max(insets.right, 20),
+            maxWidth: 280,
+          }}
+          className="absolute items-end gap-1.5"
         >
-          <View
-            style={{
-              backgroundColor: "rgba(22, 22, 24, 0.78)",
-              borderColor: "rgba(255, 255, 255, 0.14)",
-              borderWidth: 0.5,
-              borderRadius: 14,
-              paddingHorizontal: 12,
-              paddingVertical: 8,
-            }}
-          >
-            <Text
-              style={{ color: "rgba(255, 255, 255, 0.55)" }}
-              className="text-[11px] font-medium"
-              numberOfLines={1}
-            >
-              {chatPopup.senderName}
-            </Text>
-            <Text
-              style={{ color: "rgba(255, 255, 255, 0.95)" }}
-              className="mt-0.5 text-[13px] leading-[17px]"
-              numberOfLines={2}
-            >
-              {chatPopup.text}
-            </Text>
-          </View>
-        </Animated.View>
+          {chatPopups.map((popup, index) => {
+            const prev = index > 0 ? chatPopups[index - 1] : null;
+            const showSender = !prev || prev.senderName !== popup.senderName;
+            return (
+              <Animated.View
+                key={popup.id}
+                entering={FadeIn.duration(180)}
+                exiting={FadeOut.duration(220)}
+                style={{
+                  shadowColor: "#000",
+                  shadowOpacity: 0.35,
+                  shadowRadius: 12,
+                  shadowOffset: { width: 0, height: 4 },
+                }}
+                className="items-end"
+              >
+                {showSender ? (
+                  <Text
+                    style={{
+                      color: "rgba(255, 255, 255, 0.95)",
+                      textShadowColor: "rgba(0, 0, 0, 0.85)",
+                      textShadowOffset: { width: 0, height: 1 },
+                      textShadowRadius: 4,
+                    }}
+                    className="mb-1 mr-2.5 text-[11px] font-semibold"
+                    numberOfLines={1}
+                  >
+                    {popup.senderName}
+                  </Text>
+                ) : null}
+                <View
+                  style={{
+                    backgroundColor: "#1A1A1C",
+                    borderRadius: 16,
+                  }}
+                  className="px-3.5 py-2"
+                >
+                  <Text
+                    style={{ color: "#F5F5F5" }}
+                    className="text-[14px] leading-[20px]"
+                    numberOfLines={2}
+                  >
+                    {popup.text}
+                  </Text>
+                </View>
+              </Animated.View>
+            );
+          })}
+        </View>
       ) : null}
 
-      {isVideoLoading ? (
+      {isPlaybackError ? (
+        <View className="absolute inset-0 items-center justify-center gap-2 bg-[#0C0C0E] px-6">
+          <Film
+            size={28}
+            strokeWidth={1.5}
+            color="rgba(255, 255, 255, 0.4)"
+          />
+          <Text className="text-center text-xs font-medium text-secondary">
+            Can’t play this video format on this device
+          </Text>
+        </View>
+      ) : isVideoLoading ? (
         <View
           pointerEvents="none"
           className="absolute inset-0 items-center justify-center"
@@ -895,7 +1189,7 @@ export const RoomVideoPlayer = forwardRef<
               }`}
               numberOfLines={1}
             >
-              {activeMedia.title}
+              {getDisplayMediaTitle(activeMedia.title)}
             </Text>
           </View>
         ) : null}
@@ -1024,28 +1318,75 @@ export const RoomVideoPlayer = forwardRef<
                   / {formatTimestamp(durationSeconds)}
                 </Text>
               </Text>
-              <Pressable
-                onPress={toggleFullscreen}
-                accessibilityLabel={
-                  fullscreen ? "Exit Fullscreen" : "Fullscreen"
-                }
-                className={`items-center justify-center rounded-lg bg-black/55 active:opacity-75 ${
-                  fullscreen ? "h-9 w-9" : "h-8 w-8"
-                }`}
-              >
-                {fullscreen ? (
-                  <Minimize2 size={17} color={THEME.primary} />
-                ) : (
-                  <Maximize2 size={15} color={THEME.primary} />
-                )}
-              </Pressable>
+              <View className="flex-row items-center gap-2">
+                {availableSubtitleTracks.length > 0 ? (
+                  <Pressable
+                    onPress={toggleSubtitles}
+                    accessibilityLabel={
+                      activeSubtitleTrack
+                        ? `Subtitles on: ${activeSubtitleTrack.label}`
+                        : "Turn on subtitles"
+                    }
+                    style={{
+                      backgroundColor: activeSubtitleTrack
+                        ? "rgba(255, 255, 255, 0.22)"
+                        : "rgba(0, 0, 0, 0.55)",
+                    }}
+                    className={`items-center justify-center rounded-lg active:opacity-75 ${
+                      fullscreen ? "h-9 w-9" : "h-8 w-8"
+                    }`}
+                  >
+                    <Captions
+                      size={fullscreen ? 18 : 16}
+                      color={
+                        activeSubtitleTrack
+                          ? "#FFFFFF"
+                          : "rgba(255, 255, 255, 0.6)"
+                      }
+                    />
+                  </Pressable>
+                ) : null}
+                <Pressable
+                  onPress={toggleFullscreen}
+                  accessibilityLabel={
+                    fullscreen ? "Exit Fullscreen" : "Fullscreen"
+                  }
+                  className={`items-center justify-center rounded-lg bg-black/55 active:opacity-75 ${
+                    fullscreen ? "h-9 w-9" : "h-8 w-8"
+                  }`}
+                >
+                  {fullscreen ? (
+                    <Minimize2 size={17} color={THEME.primary} />
+                  ) : (
+                    <Maximize2 size={15} color={THEME.primary} />
+                  )}
+                </Pressable>
+              </View>
             </View>
 
             <GestureDetector gesture={scrubGesture}>
               <View
                 onLayout={handleTrackLayout}
-                className={`justify-end ${fullscreen ? "py-2" : "pt-2"}`}
+                className={`relative justify-end ${fullscreen ? "py-2" : "pt-2"}`}
               >
+                {scrubPosition !== null ? (
+                  <View
+                    pointerEvents="none"
+                    style={{
+                      left: `${Math.min(92, Math.max(8, progressPct))}%`,
+                      transform: [{ translateX: -24 }],
+                      bottom: fullscreen ? 22 : 16,
+                      backgroundColor: "rgba(0, 0, 0, 0.82)",
+                      borderColor: "rgba(255, 255, 255, 0.14)",
+                      borderWidth: 0.5,
+                    }}
+                    className="absolute rounded-md px-2 py-0.5"
+                  >
+                    <Text className="font-mono text-[11px] font-semibold tabular-nums text-white">
+                      {formatTimestamp(scrubPosition)}
+                    </Text>
+                  </View>
+                ) : null}
                 <View
                   className={`h-1 overflow-visible bg-white/25 ${
                     fullscreen ? "rounded-full" : ""
@@ -1071,9 +1412,13 @@ export const RoomVideoPlayer = forwardRef<
 
   return (
     <>
+      <StatusBar hidden={isFullscreen && Boolean(localVideoUri)} />
       <View
-        style={{ width: "100%", aspectRatio: 16 / 9 }}
-        className="relative z-20 bg-black"
+        style={{
+          width: "100%",
+          height: portraitPlayerHeight,
+        }}
+        className="relative z-20 shrink-0 bg-black"
       >
         {localVideoUri && !isFullscreen ? (
           <Animated.View style={[{ flex: 1 }, animatedPortraitStyle]}>
@@ -1082,33 +1427,92 @@ export const RoomVideoPlayer = forwardRef<
         ) : localVideoUri && isFullscreen ? (
           <View className="flex-1 bg-black" />
         ) : activeMedia ? (
-          <View className="flex-1 items-center justify-center gap-3 bg-[#0E0E10] px-6">
+          <View className="flex-1 items-center justify-center gap-3 bg-[#0C0C0E] px-6">
             <Text
               className="text-center text-sm font-semibold text-primary"
               numberOfLines={1}
             >
-              {activeMedia.title}
+              {getDisplayMediaTitle(activeMedia.title)}
             </Text>
-            {activeDownload?.status === "downloading" ? (
-              <View className="w-48 items-center gap-2">
-                <View className="h-1.5 w-full overflow-hidden rounded-full bg-elevated">
+            {activeDownload?.status === "downloading" ||
+            activeDownload?.status === "paused" ? (
+              <View className="items-center gap-1.5">
+                <Pressable
+                  onPress={() => {
+                    if (activeDownload.status === "downloading") {
+                      onPauseDownload?.(activeDownload.id);
+                    } else {
+                      onResumeDownload?.(activeDownload.id);
+                    }
+                  }}
+                  style={{
+                    backgroundColor: "rgba(255, 255, 255, 0.06)",
+                    borderColor: "rgba(255, 255, 255, 0.16)",
+                    borderWidth: 0.5,
+                    minWidth: 168,
+                  }}
+                  className="relative h-10 flex-row items-center justify-center gap-2 overflow-hidden rounded-xl px-5 active:opacity-80"
+                >
                   <View
-                    className="h-full rounded-full bg-accent"
+                    pointerEvents="none"
                     style={{
+                      position: "absolute",
+                      top: 0,
+                      bottom: 0,
+                      left: 0,
                       width: `${Math.round(activeDownload.progress * 100)}%`,
+                      backgroundColor:
+                        activeDownload.status === "downloading"
+                          ? "rgba(255, 255, 255, 0.2)"
+                          : "rgba(255, 255, 255, 0.1)",
                     }}
                   />
-                </View>
-                <View className="items-center gap-0.5">
-                  <Text className="text-xs text-secondary">
-                    Downloading ({Math.round(activeDownload.progress * 100)}%)
+                  {activeDownload.status === "downloading" ? (
+                    <Pause size={14} color={THEME.primary} />
+                  ) : (
+                    <RotateCw size={14} color={THEME.primary} />
+                  )}
+                  <Text className="text-xs font-semibold tabular-nums text-primary">
+                    {activeDownload.status === "downloading"
+                      ? `Pause ${Math.round(activeDownload.progress * 100)}%`
+                      : `Resume ${Math.round(activeDownload.progress * 100)}%`}
                   </Text>
-                  {formatEta(activeDownload.etaSeconds) ? (
-                    <Text className="text-[11px] text-secondary/80">
-                      {formatEta(activeDownload.etaSeconds)}
-                    </Text>
-                  ) : null}
-                </View>
+                </Pressable>
+                {activeDownload.status === "downloading" &&
+                formatEta(activeDownload.etaSeconds) ? (
+                  <Text className="text-[11px] text-secondary/75">
+                    {formatEta(activeDownload.etaSeconds)}
+                  </Text>
+                ) : null}
+              </View>
+            ) : activeDownload?.status === "error" ? (
+              <View className="items-center gap-1.5">
+                <Pressable
+                  onPress={() => {
+                    if (onResumeDownload) {
+                      onResumeDownload(activeDownload.id);
+                    } else {
+                      void onDownloadMedia(activeMedia);
+                    }
+                  }}
+                  style={{
+                    backgroundColor: "rgba(248, 113, 113, 0.14)",
+                    borderColor: "rgba(248, 113, 113, 0.28)",
+                    borderWidth: 0.5,
+                  }}
+                  className="h-10 flex-row items-center gap-2 rounded-xl px-5 active:opacity-80"
+                >
+                  <RotateCw size={14} color="#F87171" />
+                  <Text className="text-xs font-semibold text-[#F87171]">
+                    Retry Download
+                  </Text>
+                </Pressable>
+                <Text
+                  className="max-w-[220px] text-center text-[11px] text-secondary/75"
+                  numberOfLines={1}
+                >
+                  {activeDownload.errorMessage ?? "Download failed"}
+                </Text>
               </View>
             ) : (
               <Pressable
@@ -1125,12 +1529,14 @@ export const RoomVideoPlayer = forwardRef<
             )}
           </View>
         ) : (
-          <View className="flex-1 items-center justify-center gap-1.5 bg-[#0E0E10] px-6">
-            <Film size={22} color={THEME.secondary} />
-            <Text className="text-xs font-medium text-secondary">
-              {isHost
-                ? "Select a video in Media to start"
-                : "Waiting for host to select a video"}
+          <View className="flex-1 items-center justify-center gap-2.5 bg-[#0C0C0E]">
+            <Film
+              size={30}
+              strokeWidth={1.5}
+              color="rgba(255, 255, 255, 0.45)"
+            />
+            <Text className="text-[11px] font-medium tracking-wide text-secondary/65">
+              {isHost ? "Pick media" : "Waiting..."}
             </Text>
           </View>
         )}

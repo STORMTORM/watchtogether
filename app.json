@@ -10,7 +10,7 @@
     "backgroundColor": "#090909",
     "ios": {
       "icon": "./assets/images/icon.png",
-      "bundleIdentifier": "com.watchtogether.app"
+      "bundleIdentifier": "com.eepy.watchtogether"
     },
     "android": {
       "adaptiveIcon": {
@@ -55,6 +55,25 @@
     "experiments": {
       "typedRoutes": true,
       "reactCompiler": true
+    },
+    "extra": {
+      "router": {
+        "asyncRoutes": {
+          "web": true
+        }
+      },
+      "eas": {
+        "projectId": "adab4a93-5020-493f-a08b-b54522e74081"
+      }
+    },
+    "runtimeVersion": {
+      "policy": "appVersion"
+    },
+    "updates": {
+      "url": "https://u.expo.dev/adab4a93-5020-493f-a08b-b54522e74081",
+      "requestHeaders": {
+        "expo-channel-name": "production"
+      }
     }
   }
 }

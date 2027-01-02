@@ -7,7 +7,6 @@ import {
   ChevronLeft,
   Copy,
   Film,
-  Lock,
   MessageCircle,
   Users,
 } from "lucide-react-native";
@@ -22,6 +21,7 @@ interface RoomHeaderProps {
 	unreadChatCount: number;
 	mediaCount: number;
 	memberCount: number;
+	realtimeStatus?: string;
 	onSelectSection: (section: RoomSection) => void;
 	onBack: () => void;
 }
@@ -32,10 +32,28 @@ export function RoomHeader({
 	unreadChatCount,
 	mediaCount,
 	memberCount,
+	realtimeStatus = "DISCONNECTED",
 	onSelectSection,
 	onBack,
 }: RoomHeaderProps) {
 	const [copied, setCopied] = useState(false);
+
+	const isConnected = realtimeStatus === "SUBSCRIBED";
+	const isError =
+		realtimeStatus === "CHANNEL_ERROR" ||
+		realtimeStatus === "TIMED_OUT" ||
+		realtimeStatus === "CLOSED" ||
+		realtimeStatus === "DISCONNECTED";
+	const statusDotColor = isConnected
+		? THEME.success
+		: isError
+			? "#F87171"
+			: "#FBBF24";
+	const statusLabel = isConnected
+		? "Connected to room"
+		: isError
+			? "Offline"
+			: "Connecting";
 
 	const handleCopyCode = async () => {
 		await Clipboard.setStringAsync(room.room_code);
@@ -88,38 +106,53 @@ export function RoomHeader({
 				onPress={() => Keyboard.dismiss()}
 				className="min-w-0 flex-1 gap-0.5 pr-2"
 			>
-				<View className="flex-row items-center gap-1">
-					{!room.is_public ? (
-						<Lock size={11} color={THEME.secondary} />
-					) : null}
-					<Text
-						className="flex-1 text-[14px] font-semibold tracking-tight text-primary"
-						numberOfLines={1}
-						ellipsizeMode="tail"
-					>
-						{room.name}
-					</Text>
-				</View>
-				<Pressable
-					onPress={() => {
-						void handleCopyCode();
-					}}
-					hitSlop={4}
-					className="flex-row items-center gap-1 self-start active:opacity-65"
+				<Text
+					className="text-[14px] font-semibold tracking-tight text-primary"
+					numberOfLines={1}
+					ellipsizeMode="tail"
 				>
-					<Text
-						className={`font-mono text-[10px] font-medium tracking-widest ${
-							copied ? "text-primary" : "text-secondary"
-						}`}
+					{room.name}
+				</Text>
+				<View className="flex-row items-center gap-2">
+					<Pressable
+						onPress={() => {
+							void handleCopyCode();
+						}}
+						hitSlop={4}
+						className="flex-row items-center gap-1 self-start active:opacity-65"
 					>
-						{copied ? "COPIED" : room.room_code}
-					</Text>
-					{copied ? (
-						<Check size={9} color={THEME.primary} />
-					) : (
-						<Copy size={9} color={THEME.secondary} />
-					)}
-				</Pressable>
+						<Text
+							className={`font-mono text-[10px] font-medium tracking-widest ${
+								copied ? "text-primary" : "text-secondary"
+							}`}
+						>
+							{copied ? "COPIED" : room.room_code}
+						</Text>
+						{copied ? (
+							<Check size={9} color={THEME.primary} />
+						) : (
+							<Copy size={9} color={THEME.secondary} />
+						)}
+					</Pressable>
+
+					<View
+						accessibilityLabel={statusLabel}
+						className="flex-row items-center gap-1"
+					>
+						<View
+							style={{ backgroundColor: statusDotColor }}
+							className="h-1.5 w-1.5 rounded-full"
+						/>
+						{!isConnected ? (
+							<Text
+								style={{ color: statusDotColor }}
+								className="text-[10px] font-medium"
+							>
+								{statusLabel}
+							</Text>
+						) : null}
+					</View>
+				</View>
 			</Pressable>
 
 			<View

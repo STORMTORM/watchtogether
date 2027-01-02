@@ -5,6 +5,7 @@ import type {
   JoinRoomInput,
   JoinRoomResult,
   LeaveRoomResult,
+  MediaDownloadStatusPayload,
   PlaybackCommandPayload,
   PlaybackStatus,
   PresenceState,
@@ -19,36 +20,6 @@ import type {
   TypingPayload,
 } from "@/types/room";
 import type { RealtimeChannel } from "@supabase/supabase-js";
-
-export async function fetchPublicRooms(): Promise<Room[]> {
-  if (!isSupabaseConfigured) {
-    return [];
-  }
-
-  await initializeIdentity();
-  const client = requireSupabase();
-  const { data, error } = await client
-    .from("rooms")
-    .select("*, room_participants(count)")
-    .eq("is_public", true)
-    .neq("status", "ended")
-    .order("created_at", { ascending: false })
-    .limit(20);
-
-  if (error) {
-    throw new Error(error.message);
-  }
-
-  return (data ?? []).map((row) => {
-    const { room_participants, ...room } = row as Room & {
-      room_participants?: { count: number }[];
-    };
-    return {
-      ...room,
-      participant_count: room_participants?.[0]?.count ?? 0,
-    };
-  });
-}
 
 export async function fetchJoinedRooms(): Promise<Room[]> {
   if (!isSupabaseConfigured) {
@@ -72,7 +43,7 @@ export async function createRoom(input: CreateRoomInput): Promise<Room> {
 
   const { data, error } = await client.rpc("create_room", {
     p_name: input.name.trim(),
-    p_is_public: input.isPublic,
+    p_is_public: false,
     p_selected_media_title: input.selectedMediaTitle ?? null,
   });
 
@@ -266,6 +237,26 @@ export async function sendRoomMessage(
   return data as RoomChatMessage;
 }
 
+export async function fetchOlderRoomMessages(
+  roomId: string,
+  beforeIso: string,
+  limit = 50
+): Promise<RoomChatMessage[]> {
+  const client = requireSupabase();
+
+  const { data, error } = await client.rpc("get_room_messages_before", {
+    p_room_id: roomId,
+    p_before: beforeIso,
+    p_limit: limit,
+  });
+
+  if (error) {
+    throw new Error(error.message);
+  }
+
+  return Array.isArray(data) ? (data as RoomChatMessage[]) : [];
+}
+
 export async function markRoomChatRead(
   roomId: string,
   readAt?: string
@@ -303,6 +294,7 @@ export interface RoomRealtimeCallbacks {
   onChatMessage?: (message: RoomChatMessage) => void;
   onReadReceipt?: (payload: ReadReceiptPayload) => void;
   onTyping?: (payload: TypingPayload) => void;
+  onMediaStatus?: (payload: MediaDownloadStatusPayload) => void;
   onRoomUpdated?: (payload: RoomUpdatedPayload) => void;
   onPresenceSync?: (onlineGuestIds: string[], members: PresenceState[]) => void;
   onPresenceJoin?: (member: PresenceState) => void;
@@ -319,6 +311,7 @@ export function subscribeToRoomRealtime(
   sendChatMessage: (message: RoomChatMessage) => Promise<void>;
   sendReadReceipt: (payload: ReadReceiptPayload) => Promise<void>;
   sendTyping: (payload: TypingPayload) => Promise<void>;
+  sendMediaStatus: (payload: MediaDownloadStatusPayload) => Promise<void>;
   sendRoomUpdated: (payload: RoomUpdatedPayload) => Promise<void>;
   unsubscribe: () => Promise<void>;
 } {
@@ -344,6 +337,10 @@ export function subscribeToRoomRealtime(
 
   channel.on("broadcast", { event: "typing" }, ({ payload }) => {
     callbacks.onTyping?.(payload as TypingPayload);
+  });
+
+  channel.on("broadcast", { event: "media_status" }, ({ payload }) => {
+    callbacks.onMediaStatus?.(payload as MediaDownloadStatusPayload);
   });
 
   channel.on("broadcast", { event: "room_updated" }, ({ payload }) => {
@@ -414,6 +411,13 @@ export function subscribeToRoomRealtime(
       await channel.send({
         type: "broadcast",
         event: "typing",
+        payload,
+      });
+    },
+    sendMediaStatus: async (payload: MediaDownloadStatusPayload) => {
+      await channel.send({
+        type: "broadcast",
+        event: "media_status",
         payload,
       });
     },

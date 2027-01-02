@@ -2,12 +2,15 @@ import { queryKeys } from "@/hooks/queryKeys";
 import { useIdentity } from "@/hooks/useIdentity";
 import { isSupabaseConfigured } from "@/lib/supabase";
 import {
+  fetchOlderRoomMessages,
   fetchRoomDetails,
   markRoomChatRead,
   sendRoomMessage as persistRoomMessage,
   subscribeToRoomRealtime,
 } from "@/services/roomService";
 import type {
+  MediaDownloadStatusPayload,
+  ParticipantRole,
   PlaybackCommandPayload,
   PresenceState,
   ReadReceiptPayload,
@@ -31,21 +34,33 @@ export function useRoom(
   const [presenceMembers, setPresenceMembers] = useState<PresenceState[]>([]);
   const [realtimeStatus, setRealtimeStatus] = useState<string>("DISCONNECTED");
   const [liveMessages, setLiveMessages] = useState<RoomChatMessage[]>([]);
+  const [olderMessages, setOlderMessages] = useState<RoomChatMessage[]>([]);
+  const [isLoadingOlder, setIsLoadingOlder] = useState(false);
+  const [hasReachedStart, setHasReachedStart] = useState(false);
   const [liveReceipts, setLiveReceipts] = useState<
     Record<string, { displayName: string; lastReadAt: string }>
   >({});
   const [typingUsersMap, setTypingUsersMap] = useState<Record<string, string>>(
     {}
   );
+  const [memberMediaStatuses, setMemberMediaStatuses] = useState<
+    Record<string, Record<string, MediaDownloadStatusPayload>>
+  >({});
   const justJoinedRef = useRef(Boolean(justJoined));
   const recentlyLeftGuestIdsRef = useRef<Map<string, number>>(new Map());
   const typingTimeoutsRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(
     new Map()
   );
+  const pendingLeaveTimersRef = useRef<
+    Map<string, ReturnType<typeof setTimeout>>
+  >(new Map());
+  const hasSyncedPresenceRef = useRef(false);
+  const onlineGuestIdsRef = useRef<Set<string>>(new Set());
   const lastMarkedReadAtRef = useRef<number>(0);
   const lastReadPersistAtRef = useRef<number>(0);
   const lastTypingSentAtRef = useRef<number>(0);
   const wasTypingRef = useRef<boolean>(false);
+  const tempMsgSeqRef = useRef<number>(0);
 
   const commandCallbackRef = useRef(onPlaybackCommand);
   useEffect(() => {
@@ -74,6 +89,9 @@ export function useRoom(
   const sendTypingRef = useRef<
     ((payload: TypingPayload) => Promise<void>) | null
   >(null);
+  const sendMediaStatusRef = useRef<
+    ((payload: MediaDownloadStatusPayload) => Promise<void>) | null
+  >(null);
   const sendRoomUpdatedRef = useRef<
     ((payload: RoomUpdatedPayload) => Promise<void>) | null
   >(null);
@@ -96,40 +114,109 @@ export function useRoom(
   const currentParticipant = participants.find((p) => p.guest_id === guestId);
   const isHost = Boolean(room && guestId && room.host_guest_id === guestId);
   const isRoomLoaded = Boolean(room);
-  const initialRole =
+  const initialRole: ParticipantRole =
     room && guestId && room.host_guest_id === guestId ? "host" : "participant";
+  const initialRoleRef = useRef(initialRole);
+  useEffect(() => {
+    initialRoleRef.current = initialRole;
+  }, [initialRole]);
+  const isLoadingOlderRef = useRef(false);
 
   const appendMessage = useCallback((msg: RoomChatMessage) => {
     setLiveMessages((prev) => {
       if (prev.some((existing) => existing.id === msg.id)) {
         return prev;
       }
-      return [...prev.slice(-149), msg];
+      return [...prev.slice(-199), msg];
     });
   }, []);
 
   const serverMessages = query.data?.messages;
   const chatMessages = useMemo(() => {
-    if (!serverMessages || serverMessages.length === 0) {
+    if (
+      (!serverMessages || serverMessages.length === 0) &&
+      olderMessages.length === 0
+    ) {
       return liveMessages;
     }
     const seen = new Set<string>();
-    const merged: RoomChatMessage[] = [];
+    const merged: { msg: RoomChatMessage; order: number }[] = [];
+    let idx = 0;
     for (const msg of liveMessages) {
       if (!seen.has(msg.id)) {
         seen.add(msg.id);
-        merged.push(msg);
+        merged.push({ msg, order: idx++ });
       }
     }
-    for (const msg of serverMessages) {
+    for (const msg of serverMessages ?? []) {
       if (!seen.has(msg.id)) {
         seen.add(msg.id);
-        merged.push(msg);
+        merged.push({ msg, order: idx++ });
       }
     }
-    merged.sort((a, b) => Date.parse(a.sentAt) - Date.parse(b.sentAt));
-    return merged.slice(-150);
-  }, [serverMessages, liveMessages]);
+    for (const msg of olderMessages) {
+      if (!seen.has(msg.id)) {
+        seen.add(msg.id);
+        merged.push({ msg, order: idx++ });
+      }
+    }
+    merged.sort((a, b) => {
+      const diff = Date.parse(a.msg.sentAt) - Date.parse(b.msg.sentAt);
+      if (!Number.isNaN(diff) && diff !== 0) return diff;
+      return a.order - b.order;
+    });
+    return merged.map((entry) => entry.msg);
+  }, [serverMessages, olderMessages, liveMessages]);
+
+  const hasMoreMessages =
+    !hasReachedStart &&
+    ((serverMessages?.length ?? 0) >= 100 || olderMessages.length > 0);
+
+  const oldestPersistedSentAt = useMemo(() => {
+    for (const msg of chatMessages) {
+      if (msg.kind === "chat" && !msg.id.startsWith("temp-")) {
+        return msg.sentAt;
+      }
+    }
+    return null;
+  }, [chatMessages]);
+
+  const loadOlderMessages = useCallback(async () => {
+    if (
+      !roomId ||
+      !oldestPersistedSentAt ||
+      hasReachedStart ||
+      !hasMoreMessages ||
+      isLoadingOlderRef.current
+    ) {
+      return;
+    }
+    isLoadingOlderRef.current = true;
+    setIsLoadingOlder(true);
+    try {
+      const page = await fetchOlderRoomMessages(
+        roomId,
+        oldestPersistedSentAt,
+        50
+      );
+      if (page.length < 50) {
+        setHasReachedStart(true);
+      }
+      if (page.length > 0) {
+        setOlderMessages((prev) => {
+          const existingIds = new Set(prev.map((m) => m.id));
+          const unique = page.filter((m) => !existingIds.has(m.id));
+          if (unique.length === 0) return prev;
+          return [...unique, ...prev];
+        });
+      }
+    } catch {
+      // Ignore transient pagination errors; user can scroll again to retry
+    } finally {
+      isLoadingOlderRef.current = false;
+      setIsLoadingOlder(false);
+    }
+  }, [roomId, oldestPersistedSentAt, hasReachedStart, hasMoreMessages]);
 
   const serverParticipants = query.data?.participants;
   const readReceipts = useMemo(() => {
@@ -180,11 +267,16 @@ export function useRoom(
 
   useEffect(() => {
     const timers = typingTimeoutsRef.current;
+    const leaveTimers = pendingLeaveTimersRef.current;
     return () => {
       for (const timer of timers.values()) {
         clearTimeout(timer);
       }
       timers.clear();
+      for (const timer of leaveTimers.values()) {
+        clearTimeout(timer);
+      }
+      leaveTimers.clear();
     };
   }, []);
 
@@ -222,7 +314,7 @@ export function useRoom(
       {
         guestId,
         displayName: username,
-        role: initialRole,
+        role: initialRoleRef.current,
         onlineAt: new Date().toISOString(),
         justJoined: justJoinedRef.current,
       },
@@ -274,6 +366,28 @@ export function useRoom(
             clearTypingUser(payload.guestId);
           }, 3500);
           typingTimeoutsRef.current.set(payload.guestId, timer);
+        },
+        onMediaStatus: (payload) => {
+          if (!payload?.guestId || !payload?.driveUrl) return;
+          setMemberMediaStatuses((prev) => {
+            const byUrl = prev[payload.driveUrl] ?? {};
+            const existing = byUrl[payload.guestId];
+            if (
+              existing &&
+              existing.status === payload.status &&
+              Math.round(existing.progress * 100) ===
+                Math.round(payload.progress * 100)
+            ) {
+              return prev;
+            }
+            return {
+              ...prev,
+              [payload.driveUrl]: {
+                ...byUrl,
+                [payload.guestId]: payload,
+              },
+            };
+          });
         },
         onRoomUpdated: (payload) => {
           if (payload.reason === "room_ended") {
@@ -328,12 +442,38 @@ export function useRoom(
           void refetchRef.current();
         },
         onPresenceSync: (ids, members) => {
+          hasSyncedPresenceRef.current = true;
+          onlineGuestIdsRef.current = new Set(ids);
           setOnlineGuestIds(ids);
           setPresenceMembers(members);
         },
         onPresenceJoin: (member) => {
           void refetchRef.current();
           if (member.guestId === guestId) return;
+
+          // Cancel any pending offline message if they just reconnected quickly
+          const pendingLeave = pendingLeaveTimersRef.current.get(
+            member.guestId
+          );
+          if (pendingLeave) {
+            clearTimeout(pendingLeave);
+            pendingLeaveTimersRef.current.delete(member.guestId);
+            onlineGuestIdsRef.current.add(member.guestId);
+            return;
+          }
+
+          // Ignore initial snapshot joins for members already in the room
+          if (!hasSyncedPresenceRef.current) {
+            onlineGuestIdsRef.current.add(member.guestId);
+            return;
+          }
+
+          // Ignore duplicate join events if already marked online
+          if (onlineGuestIdsRef.current.has(member.guestId) && !member.justJoined) {
+            return;
+          }
+
+          onlineGuestIdsRef.current.add(member.guestId);
           appendMessage({
             id: `join-${member.guestId}-${Date.now()}`,
             kind: "system",
@@ -350,12 +490,20 @@ export function useRoom(
           if (leftAt && Date.now() - leftAt < 5000) {
             return;
           }
-          appendMessage({
-            id: `leave-${member.guestId}-${Date.now()}`,
-            kind: "system",
-            text: `${member.displayName} went offline`,
-            sentAt: new Date().toISOString(),
-          });
+          if (pendingLeaveTimersRef.current.has(member.guestId)) {
+            return;
+          }
+          const timer = setTimeout(() => {
+            pendingLeaveTimersRef.current.delete(member.guestId);
+            onlineGuestIdsRef.current.delete(member.guestId);
+            appendMessage({
+              id: `leave-${member.guestId}-${Date.now()}`,
+              kind: "system",
+              text: `${member.displayName} went offline`,
+              sentAt: new Date().toISOString(),
+            });
+          }, 5000);
+          pendingLeaveTimersRef.current.set(member.guestId, timer);
         },
         onStatusChange: (status) => {
           setRealtimeStatus(status);
@@ -372,13 +520,21 @@ export function useRoom(
     sendChatRef.current = sub.sendChatMessage;
     sendReadReceiptRef.current = sub.sendReadReceipt;
     sendTypingRef.current = sub.sendTyping;
+    sendMediaStatusRef.current = sub.sendMediaStatus;
     sendRoomUpdatedRef.current = sub.sendRoomUpdated;
 
+    const pendingLeaveTimers = pendingLeaveTimersRef.current;
     return () => {
+      hasSyncedPresenceRef.current = false;
+      for (const timer of pendingLeaveTimers.values()) {
+        clearTimeout(timer);
+      }
+      pendingLeaveTimers.clear();
       sendCommandRef.current = null;
       sendChatRef.current = null;
       sendReadReceiptRef.current = null;
       sendTypingRef.current = null;
+      sendMediaStatusRef.current = null;
       sendRoomUpdatedRef.current = null;
       sub.unsubscribe().catch(() => {});
     };
@@ -387,7 +543,6 @@ export function useRoom(
     guestId,
     username,
     isRoomLoaded,
-    initialRole,
     appendMessage,
     clearTypingUser,
   ]);
@@ -406,7 +561,8 @@ export function useRoom(
       const trimmed = text.trim();
       if (!trimmed || !guestId || !username || !roomId) return;
 
-      const tempId = `temp-${guestId}-${Date.now()}`;
+      tempMsgSeqRef.current += 1;
+      const tempId = `temp-${guestId}-${Date.now()}-${tempMsgSeqRef.current}`;
       const optimisticMsg: RoomChatMessage = {
         id: tempId,
         kind: "chat",
@@ -421,14 +577,17 @@ export function useRoom(
       try {
         const persisted = await persistRoomMessage(roomId, trimmed);
         setLiveMessages((prev) => {
-          const withoutTemp = prev.filter((m) => m.id !== tempId);
-          if (withoutTemp.some((m) => m.id === persisted.id)) {
-            return withoutTemp;
+          const alreadyHasPersisted = prev.some((m) => m.id === persisted.id);
+          if (alreadyHasPersisted) {
+            return prev.filter((m) => m.id !== tempId);
           }
-          return [
-            ...withoutTemp.slice(-149),
-            { ...persisted, clientKey: tempId },
-          ];
+          const tempIdx = prev.findIndex((m) => m.id === tempId);
+          if (tempIdx === -1) {
+            return [...prev.slice(-199), { ...persisted, clientKey: tempId }];
+          }
+          const next = [...prev];
+          next[tempIdx] = { ...persisted, clientKey: tempId };
+          return next;
         });
         if (sendChatRef.current) {
           await sendChatRef.current(persisted);
@@ -495,6 +654,27 @@ export function useRoom(
     [guestId, username]
   );
 
+  const sendMediaStatus = useCallback(
+    (
+      driveUrl: string,
+      status: MediaDownloadStatusPayload["status"],
+      progress: number
+    ) => {
+      if (!guestId || !username || !driveUrl) return;
+      void sendMediaStatusRef.current
+        ?.({
+          guestId,
+          displayName: username,
+          driveUrl,
+          status,
+          progress,
+          sentAt: new Date().toISOString(),
+        })
+        .catch(() => {});
+    },
+    [guestId, username]
+  );
+
   const sendRoomUpdated = useCallback(
     async (
       reason: RoomUpdatedPayload["reason"],
@@ -535,8 +715,12 @@ export function useRoom(
     presenceMembers,
     realtimeStatus,
     chatMessages,
+    isLoadingOlder,
+    hasMoreMessages,
+    loadOlderMessages,
     readReceipts,
     typingUsers,
+    memberMediaStatuses,
     isLoading: query.isLoading,
     error: query.error,
     refetch: query.refetch,
@@ -544,6 +728,7 @@ export function useRoom(
     sendChatMessage,
     markChatRead,
     notifyTyping,
+    sendMediaStatus,
     sendRoomUpdated,
   };
 }
